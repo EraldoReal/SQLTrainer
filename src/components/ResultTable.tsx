@@ -12,9 +12,13 @@ import {
   Trash2,
   Check,
   Terminal,
+  Search,
+  Rows3,
 } from 'lucide-react';
 import { QueryHistoryEntry, QueryResult, SqlCellValue } from '../types/sql';
 import { Language, getTranslations, localizeText } from '../i18n/translations';
+import { useStoredState } from '../utils/useStoredState';
+import { buttonGhost, textInput } from './ui/styles';
 
 interface ResultTableProps {
   results: QueryResult[];
@@ -49,6 +53,9 @@ function compareCells(a: SqlCellValue, b: SqlCellValue): number {
   return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
 }
 
+// Rendering tens of thousands of rows at once would freeze the browser
+const ROW_PAGE_SIZE = 500;
+
 export const ResultTable: React.FC<ResultTableProps> = ({
   results,
   error,
@@ -65,11 +72,17 @@ export const ResultTable: React.FC<ResultTableProps> = ({
   const [sortDir, setSortDir] = useState<SortDirection>(null);
   const [showHistory, setShowHistory] = useState(false);
   const [pngCopied, setPngCopied] = useState(false);
+  const [visibleRows, setVisibleRows] = useState(ROW_PAGE_SIZE);
+
+  const [filter, setFilter] = useState('');
+  const [compact, setCompact] = useStoredState('resultsCompact', true);
 
   useEffect(() => {
+    setFilter('');
     setSortCol(null);
     setSortDir(null);
     setActiveIndex(0);
+    setVisibleRows(ROW_PAGE_SIZE);
   }, [results]);
 
   const safeIndex = activeIndex < results.length ? activeIndex : 0;
@@ -86,6 +99,24 @@ export const ResultTable: React.FC<ResultTableProps> = ({
     return copy;
   }, [currentResult, sortCol, sortDir]);
 
+  /** Rows as shown: sorted, then narrowed by the search field. */
+  const shownRows = useMemo(() => {
+    const query = filter.trim().toLowerCase();
+    if (!query) return sortedRows;
+    return sortedRows.filter((row) =>
+      row.some((cell) => formatCellValue(cell, t.results.nullValue).toLowerCase().includes(query))
+    );
+  }, [filter, sortedRows, t.results.nullValue]);
+
+  // Exports contain what is on screen, including sorting and filtering
+  const shownResult = (): QueryResult => ({
+    ...currentResult!,
+    values: shownRows,
+    rowCount: shownRows.length,
+  });
+
+  const cellPadding = compact ? 'py-0.5' : 'py-2';
+
   const handleSort = (colIdx: number) => {
     if (sortCol !== colIdx) {
       setSortCol(colIdx);
@@ -100,7 +131,7 @@ export const ResultTable: React.FC<ResultTableProps> = ({
 
   const handlePngClick = async () => {
     if (!currentResult) return;
-    await onCapturePng(currentResult);
+    await onCapturePng(shownResult());
     setPngCopied(true);
     setTimeout(() => setPngCopied(false), 1800);
   };
@@ -108,7 +139,7 @@ export const ResultTable: React.FC<ResultTableProps> = ({
   return (
     <div className="relative flex flex-col h-full bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800">
       {/* Header bar */}
-      <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/40 shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/40 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
             {t.results.title}
@@ -122,8 +153,10 @@ export const ResultTable: React.FC<ResultTableProps> = ({
                   type="button"
                   onClick={() => {
                     setActiveIndex(idx);
+                    setFilter('');
                     setSortCol(null);
                     setSortDir(null);
+                    setVisibleRows(ROW_PAGE_SIZE);
                   }}
                   className={`px-1.5 py-0.5 text-[10px] font-mono rounded border transition-colors ${
                     safeIndex === idx
@@ -153,12 +186,44 @@ export const ResultTable: React.FC<ResultTableProps> = ({
         </div>
 
         {/* Actions */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 ml-auto">
+          {currentResult && currentResult.columns.length > 0 && !error && (
+            <>
+              <div className="relative hidden sm:block">
+                <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
+                <input
+                  type="search"
+                  value={filter}
+                  onChange={(e) => {
+                    setFilter(e.target.value);
+                    setVisibleRows(ROW_PAGE_SIZE);
+                  }}
+                  onKeyDown={(e) => e.key === 'Escape' && setFilter('')}
+                  aria-label={localizeText(language, 'Im Ergebnis suchen', 'Search results')}
+                  placeholder={localizeText(language, 'Im Ergebnis suchen…', 'Search results…')}
+                  className={`${textInput} w-40 pl-7`}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => setCompact((value) => !value)}
+                aria-pressed={!compact}
+                title={
+                  compact
+                    ? localizeText(language, 'Größere Zeilen', 'Comfortable rows')
+                    : localizeText(language, 'Kompakte Zeilen', 'Compact rows')
+                }
+                className={buttonGhost}
+              >
+                <Rows3 className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
           {currentResult && currentResult.columns.length > 0 && !error && (
             <>
               <button
                 type="button"
-                onClick={() => onExportCsv(currentResult)}
+                onClick={() => onExportCsv(shownResult())}
                 className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
                 title={t.controls.exportCsv}
               >
@@ -317,7 +382,7 @@ export const ResultTable: React.FC<ResultTableProps> = ({
           <table className="w-full border-collapse text-left font-mono text-xs">
             <thead className="sticky top-0 z-10 bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700">
               <tr>
-                <th className="w-10 px-2.5 py-1.5 text-[10px] font-semibold text-slate-400 dark:text-slate-500 border-r border-slate-200 dark:border-slate-700 text-right select-none">
+                <th className="sticky left-0 bg-slate-100 dark:bg-slate-800 w-10 px-2.5 py-1.5 text-[10px] font-semibold text-slate-400 dark:text-slate-500 border-r border-slate-200 dark:border-slate-700 text-right select-none">
                   #
                 </th>
                 {currentResult.columns.map((col, idx) => {
@@ -349,12 +414,12 @@ export const ResultTable: React.FC<ResultTableProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
-              {sortedRows.map((row, rIdx) => (
+              {shownRows.slice(0, visibleRows).map((row, rIdx) => (
                 <tr
                   key={rIdx}
-                  className="hover:bg-blue-50/40 dark:hover:bg-blue-950/20 transition-colors"
+                  className="group even:bg-slate-50 dark:even:bg-slate-800/30 hover:bg-blue-50! dark:hover:bg-blue-950/40!"
                 >
-                  <td className="px-2.5 py-1 text-[10px] text-slate-400 dark:text-slate-500 border-r border-slate-200/70 dark:border-slate-800 text-right select-none">
+                  <td className={`sticky left-0 bg-slate-50 dark:bg-slate-900 px-2.5 ${cellPadding} text-[10px] text-slate-400 dark:text-slate-500 border-r border-slate-200/70 dark:border-slate-800 text-right select-none`}>
                     {rIdx + 1}
                   </td>
                   {row.map((cell, cIdx) => {
@@ -362,7 +427,7 @@ export const ResultTable: React.FC<ResultTableProps> = ({
                     return (
                       <td
                         key={cIdx}
-                        className={`px-3 py-1 border-r border-slate-200/70 dark:border-slate-800 last:border-r-0 whitespace-nowrap max-w-xs truncate ${
+                        className={`px-3 ${cellPadding} border-r border-slate-200/70 dark:border-slate-800 last:border-r-0 whitespace-nowrap max-w-xs truncate ${
                           isNull
                             ? 'italic text-slate-400 dark:text-slate-500'
                             : typeof cell === 'number'
@@ -379,6 +444,29 @@ export const ResultTable: React.FC<ResultTableProps> = ({
               ))}
             </tbody>
           </table>
+        )}
+        {!error && currentResult && sortedRows.length > 0 && shownRows.length === 0 && (
+          <p className="p-4 text-xs text-center text-slate-500">
+            {localizeText(language, 'Keine Zeile passt zur Suche.', 'No row matches the search.')}
+          </p>
+        )}
+        {!error && currentResult && shownRows.length > visibleRows && (
+          <div className="flex items-center gap-3 px-3 py-2 text-xs text-slate-500 dark:text-slate-400">
+            <span>
+              {localizeText(
+                language,
+                `${visibleRows} von ${shownRows.length} Zeilen angezeigt`,
+                `Showing ${visibleRows} of ${shownRows.length} rows`
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => setVisibleRows((n) => n + ROW_PAGE_SIZE)}
+              className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              {localizeText(language, 'Mehr anzeigen', 'Show more')}
+            </button>
+          </div>
         )}
       </div>
     </div>

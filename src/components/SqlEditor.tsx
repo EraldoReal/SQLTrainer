@@ -12,12 +12,22 @@ import { Language, getTranslations } from '../i18n/translations';
 export interface SqlEditorHandle {
   insertText: (text: string) => void;
   focus: () => void;
+  /** Selected text, or an empty string. */
+  getSelection: () => string;
+}
+
+export interface CursorInfo {
+  line: number;
+  column: number;
+  selected: number;
 }
 
 interface SqlEditorProps {
   value: string;
   onChange: (value: string) => void;
-  onExecute: () => void;
+  /** Receives the selected text when only a part should run. */
+  onExecute: (selection?: string) => void;
+  onCursorChange?: (info: CursorInfo) => void;
   schema: TableSchema[];
   dialect: SqlDialect;
   theme: 'light' | 'dark';
@@ -130,10 +140,22 @@ function createFunctionCompletionSource(schema: TableSchema[]) {
   };
 }
 
+function selectedText(state: EditorState): string {
+  const { from, to } = state.selection.main;
+  return state.sliceDoc(from, to).trim();
+}
+
+function cursorInfo(state: EditorState): CursorInfo {
+  const { from, to, head } = state.selection.main;
+  const line = state.doc.lineAt(head);
+  return { line: line.number, column: head - line.from + 1, selected: to - from };
+}
+
 export const SqlEditor: React.FC<SqlEditorProps> = ({
   value,
   onChange,
   onExecute,
+  onCursorChange,
   schema,
   dialect,
   theme,
@@ -152,6 +174,9 @@ export const SqlEditor: React.FC<SqlEditorProps> = ({
   const onExecuteRef = useRef(onExecute);
   onExecuteRef.current = onExecute;
 
+  const onCursorRef = useRef(onCursorChange);
+  onCursorRef.current = onCursorChange;
+
   const t = getTranslations(language);
 
   useEffect(() => {
@@ -164,8 +189,8 @@ export const SqlEditor: React.FC<SqlEditorProps> = ({
       keymap.of([
         {
           key: 'Mod-Enter',
-          run: () => {
-            onExecuteRef.current();
+          run: (view) => {
+            onExecuteRef.current(selectedText(view.state) || undefined);
             return true;
           },
         },
@@ -205,6 +230,9 @@ export const SqlEditor: React.FC<SqlEditorProps> = ({
           if (update.docChanged) {
             onChangeRef.current(update.state.doc.toString());
           }
+          if (update.docChanged || update.selectionSet) {
+            onCursorRef.current?.(cursorInfo(update.state));
+          }
         }),
       ],
     });
@@ -215,6 +243,7 @@ export const SqlEditor: React.FC<SqlEditorProps> = ({
     });
 
     viewRef.current = view;
+    onCursorRef.current?.(cursorInfo(view.state));
 
     if (editorRef) {
       editorRef.current = {
@@ -231,6 +260,7 @@ export const SqlEditor: React.FC<SqlEditorProps> = ({
         focus: () => {
           viewRef.current?.focus();
         },
+        getSelection: () => (viewRef.current ? selectedText(viewRef.current.state) : ''),
       };
     }
 

@@ -904,8 +904,37 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 {isEn ? 'Changelog & Version History' : 'Changelog & Versionshistorie'}
               </h2>
               <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                {isEn ? 'Current: v1.0.1' : 'Aktuell: v1.0.1'}
+                {isEn ? 'Current: v1.0.2' : 'Aktuell: v1.0.2'}
               </span>
+            </div>
+
+            <div className="border-t border-slate-100 dark:border-slate-800 pt-3 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded font-mono text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                  v1.0.2
+                </span>
+                <span className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                  {isEn ? 'New Editor & Hub, MySQL Dumps, ER Designer' : 'Neuer Editor & Hub, MySQL-Dumps, ER-Designer'}
+                </span>
+                <span className="text-[11px] font-mono text-slate-400">2026-12-05</span>
+              </div>
+              <ul className="list-disc list-inside text-xs text-slate-600 dark:text-slate-400 space-y-1 pl-1">
+                <li>
+                  {isEn
+                    ? 'Redesigned SQL editor and hub: command palette, keyboard shortcuts, resizable panels, status bar'
+                    : 'Neu gestalteter SQL-Editor und Hub: Befehlspalette, Tastenkürzel, veränderbare Bereiche, Statusleiste'}
+                </li>
+                <li>
+                  {isEn
+                    ? 'MySQL Workbench dumps can be opened; broader MySQL emulation and multiple query tabs'
+                    : 'MySQL-Workbench-Exporte lassen sich öffnen; erweiterte MySQL-Nachbildung und mehrere Abfrage-Tabs'}
+                </li>
+                <li>
+                  {isEn
+                    ? 'ER designer: draw relationships directly, editable foreign keys, lines route around tables'
+                    : 'ER-Designer: Beziehungen direkt zeichnen, Fremdschlüssel änderbar, Linien weichen Tabellen aus'}
+                </li>
+              </ul>
             </div>
 
             <div className="border-t border-slate-100 dark:border-slate-800 pt-3 space-y-1.5">

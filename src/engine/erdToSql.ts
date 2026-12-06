@@ -26,6 +26,10 @@ export interface ErdRelation {
   toEntityId: string;
   cardinality: ErdCardinality;
   label?: string;
+  /** Custom foreign key name (n:m: junction column referencing `fromEntityId`). */
+  fkName?: string;
+  /** n:m only: junction column referencing `toEntityId`. */
+  fkName2?: string;
 }
 
 export interface ErdModel {
@@ -221,6 +225,8 @@ export function normalizeErdModel(input: unknown): ErdModel | null {
       toEntityId: r.toEntityId,
       cardinality: r.cardinality,
       ...(typeof r.label === 'string' && r.label ? { label: r.label } : {}),
+      ...(typeof r.fkName === 'string' && r.fkName ? { fkName: r.fkName } : {}),
+      ...(typeof r.fkName2 === 'string' && r.fkName2 ? { fkName2: r.fkName2 } : {}),
     });
   }
 
@@ -342,7 +348,8 @@ function sortEntitiesByDependencies(
   return sorted;
 }
 
-interface GeneratedFk {
+export interface GeneratedFk {
+  relationId: string;
   columnName: string;
   columnType: string;
   notNull: boolean;
@@ -351,16 +358,8 @@ interface GeneratedFk {
   refColumn: string;
 }
 
-export function generateSqlFromErd(
-  entities: ErdEntity[],
-  relations: ErdRelation[],
-  dialect: SqlDialect
-): string {
-  if (entities.length === 0) {
-    return '-- Noch keine Tabellen im ER-Modell vorhanden.';
-  }
-
-  const q = (name: string) => quoteIdentifier(name, dialect);
+/** Assigns unique table names and derives the foreign keys of 1:1 and 1:N relations. */
+export function resolveForeignKeys(entities: ErdEntity[], relations: ErdRelation[]) {
   const orderedEntities = sortEntitiesByDependencies(entities, relations);
   const entityById = new Map<string, ErdEntity>();
   const tableNameById = new Map<string, string>();
@@ -393,7 +392,7 @@ export function generateSqlFromErd(
 
     const fromTable = tableNameById.get(fromEnt.id)!;
     const fromPk = getPrimaryKeyColumn(fromEnt);
-    const fkBaseName = `${fromTable}_${fromPk.name}`;
+    const fkBaseName = sanitizeIdentifier(rel.fkName ?? '', `${fromTable}_${fromPk.name}`);
 
     const existingFks = fksByEntityId.get(toEnt.id)!;
     let fkColName = fkBaseName;
@@ -407,6 +406,7 @@ export function generateSqlFromErd(
     }
 
     existingFks.push({
+      relationId: rel.id,
       columnName: fkColName,
       columnType: fromPk.type,
       notNull: true,
@@ -415,6 +415,35 @@ export function generateSqlFromErd(
       refColumn: fromPk.name,
     });
   }
+
+  return { orderedEntities, entityById, tableNameById, usedTableNames, fksByEntityId };
+}
+
+/** Column names of the junction table generated for an n:m relation. */
+export function junctionColumnNames(
+  relation: ErdRelation,
+  fromDefault: string,
+  toDefault: string
+): [string, string] {
+  const first = sanitizeIdentifier(relation.fkName ?? '', fromDefault);
+  const second = sanitizeIdentifier(relation.fkName2 ?? '', toDefault);
+  return first.toLowerCase() === second.toLowerCase()
+    ? [`${first}_1`, `${second}_2`]
+    : [first, second];
+}
+
+export function generateSqlFromErd(
+  entities: ErdEntity[],
+  relations: ErdRelation[],
+  dialect: SqlDialect
+): string {
+  if (entities.length === 0) {
+    return '-- Noch keine Tabellen im ER-Modell vorhanden.';
+  }
+
+  const q = (name: string) => quoteIdentifier(name, dialect);
+  const { orderedEntities, entityById, tableNameById, usedTableNames, fksByEntityId } =
+    resolveForeignKeys(entities, relations);
 
   const statements: string[] = [];
 
@@ -529,12 +558,11 @@ export function generateSqlFromErd(
     }
     usedTableNames.add(junctionName.toLowerCase());
 
-    let col1 = `${fromTable}_${fromPk.name}`;
-    let col2 = `${toTable}_${toPk.name}`;
-    if (col1.toLowerCase() === col2.toLowerCase()) {
-      col1 = `${col1}_1`;
-      col2 = `${col2}_2`;
-    }
+    const [col1, col2] = junctionColumnNames(
+      rel,
+      `${fromTable}_${fromPk.name}`,
+      `${toTable}_${toPk.name}`
+    );
 
     const type1 = mapTypeForDialect(fromPk.type, dialect);
     const type2 = mapTypeForDialect(toPk.type, dialect);

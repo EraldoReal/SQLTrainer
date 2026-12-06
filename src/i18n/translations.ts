@@ -20,9 +20,6 @@ export interface Translations {
     exportSql: string;
     exportCsv: string;
     importSql: string;
-    dialectLabel: string;
-    dialectMysql: string;
-    dialectSqlite: string;
     themeLight: string;
     themeDark: string;
     language: string;
@@ -177,9 +174,6 @@ export const translations: Record<Language, Translations> = {
       exportSql: 'SQL exportieren',
       exportCsv: 'CSV exportieren',
       importSql: 'SQL importieren',
-      dialectLabel: 'Dialekt',
-      dialectMysql: 'MySQL-Modus',
-      dialectSqlite: 'SQLite',
       themeLight: 'Helles Design',
       themeDark: 'Dunkles Design',
       language: 'Sprache',
@@ -300,7 +294,7 @@ export const translations: Record<Language, Translations> = {
       features: {
         browserTitle: 'Keine Installation nötig',
         browserDesc: 'Läuft lokal per WebAssembly (sql.js) direkt in deinem Browser – sofort startklar.',
-        dialectTitle: 'MySQL-Modus & SQLite',
+        dialectTitle: 'MySQL-Syntax',
         dialectDesc: 'Unterstützt MySQL-typische Befehle wie SHOW TABLES, DESCRIBE, LIMIT und CONCAT.',
         feedbackTitle: 'Automatische Auswertung',
         feedbackDesc: 'Prüfe deine Lösungen sofort gegen die Musterlösung – inklusive Spalten- und Wertevergleich.',
@@ -333,9 +327,6 @@ export const translations: Record<Language, Translations> = {
       exportSql: 'Export SQL',
       exportCsv: 'Export CSV',
       importSql: 'Import SQL',
-      dialectLabel: 'Dialect',
-      dialectMysql: 'MySQL Mode',
-      dialectSqlite: 'SQLite',
       themeLight: 'Light Mode',
       themeDark: 'Dark Mode',
       language: 'Language',
@@ -456,7 +447,7 @@ export const translations: Record<Language, Translations> = {
       features: {
         browserTitle: 'Zero Setup Required',
         browserDesc: 'Runs locally via WebAssembly (sql.js) directly in your browser – ready in seconds.',
-        dialectTitle: 'MySQL Mode & SQLite',
+        dialectTitle: 'MySQL Syntax',
         dialectDesc: 'Supports MySQL-style commands like SHOW TABLES, DESCRIBE, LIMIT, and CONCAT.',
         feedbackTitle: 'Instant Automated Grading',
         feedbackDesc: 'Verify your query against the reference solution with column and row comparison.',

@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "desktop-app-design": {
+      "commit": "8d73b162b6049d4504bc9f2e0ceb1b57fb79cd63",
+      "computedHash": "eb670e7422b21d5b8e2078693ec9786d9e61de06b4987d948ec5f1c1debf9bcf",
+      "skillPath": "skills/desktop-app-design/SKILL.md",
+      "source": "phazurlabs/sumi",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

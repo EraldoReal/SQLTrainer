@@ -7,7 +7,6 @@ import {
   Download,
   GripVertical,
   KeyRound,
-  Link2,
   Network,
   Plus,
   RotateCcw,
@@ -19,7 +18,9 @@ import {
 import {
   DEFAULT_ERD_MODEL,
   generateSqlFromErd,
+  junctionColumnNames,
   normalizeErdModel,
+  resolveForeignKeys,
   sanitizeIdentifier,
   type ErdCardinality,
   type ErdColumn,
@@ -28,16 +29,18 @@ import {
   type ErdRelation,
 } from '@/engine/erdToSql';
 import type { Language } from '@/i18n/translations';
-import type { SqlDialect } from '@/types/sql';
 import {
   createErdModelId,
   getSavedErdModel,
   saveErdModel,
   type SavedErdModel,
 } from '@/utils/savedErdStore';
+import { ErdToolPalette, type ErdTool } from './erd/ErdToolPalette';
+import { ErdConnector } from './erd/ErdConnector';
+import { CommitInput } from './erd/CommitInput';
+import { routeConnector, type Rect } from './erd/router';
 
 export interface ErdDesignerProps {
-  dialect: SqlDialect;
   language: Language;
   onCreateDatabase: (sql: string, dbName: string) => void;
   onBack?: () => void;
@@ -46,12 +49,15 @@ export interface ErdDesignerProps {
 }
 
 const STORAGE_KEY = 'sqltrainer_erd_model_v1';
-const CARD_WIDTH = 280;
+const EMPTY_MODEL: ErdModel = { entities: [], relations: [] };
+const CARD_WIDTH = 320;
 const CARD_HEADER_HEIGHT = 42;
 const CARD_ROW_HEIGHT = 34;
 const CARD_FOOTER_HEIGHT = 36;
 const JUNCTION_CARD_WIDTH = 236;
-const JUNCTION_CARD_HEIGHT = 108;
+const JUNCTION_HEADER_HEIGHT = 52;
+const JUNCTION_ROW_HEIGHT = 30;
+const JUNCTION_CARD_HEIGHT = JUNCTION_HEADER_HEIGHT + 2 * JUNCTION_ROW_HEIGHT + 4;
 
 const COLUMN_TYPES = [
   'INT',
@@ -68,32 +74,42 @@ function createId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function loadInitialModel(): ErdModel {
-  if (typeof window === 'undefined') return DEFAULT_ERD_MODEL;
+/** The last unsaved diagram, offered for restoring in an empty designer. */
+function loadDraft(): ErdModel | null {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_ERD_MODEL;
-    const normalized = normalizeErdModel(JSON.parse(raw));
-    if (normalized) return normalized;
+    const normalized = raw ? normalizeErdModel(JSON.parse(raw)) : null;
+    return normalized && normalized.entities.length > 0 ? normalized : null;
   } catch {
-    // Ignore malformed localStorage data
+    return null;
   }
-  return DEFAULT_ERD_MODEL;
 }
 
-function estimateCardHeight(entity: ErdEntity): number {
-  return CARD_HEADER_HEIGHT + Math.max(1, entity.columns.length) * CARD_ROW_HEIGHT + CARD_FOOTER_HEIGHT;
+function estimateCardHeight(entity: ErdEntity, foreignKeyRows = 0): number {
+  const rows = Math.max(1, entity.columns.length + foreignKeyRows);
+  return CARD_HEADER_HEIGHT + rows * CARD_ROW_HEIGHT + CARD_FOOTER_HEIGHT;
 }
 
-function getCardinalityLabels(cardinality: ErdCardinality): { from: string; to: string } {
-  switch (cardinality) {
-    case '1:1':
-      return { from: '1', to: '1' };
-    case '1:N':
-      return { from: '1', to: 'N' };
-    case 'N:M':
-      return { from: 'N', to: 'M' };
+/** Vertical centre of a column row on the canvas. */
+function rowCenter(entity: ErdEntity, row: number): number {
+  return entity.y + 1 + CARD_HEADER_HEIGHT + row * CARD_ROW_HEIGHT + CARD_ROW_HEIGHT / 2;
+}
+
+/** Nearest vertical position at which a junction card at `x` covers no other card. */
+function freeSpotY(x: number, y: number, cards: Rect[]): number {
+  const isFree = (top: number) =>
+    cards.every(
+      (c) =>
+        x >= c.x + c.width + 40 ||
+        x + JUNCTION_CARD_WIDTH + 40 <= c.x ||
+        top >= c.y + c.height + 40 ||
+        top + JUNCTION_CARD_HEIGHT + 40 <= c.y
+    );
+  for (let offset = 0; offset < 4000; offset += 20) {
+    if (isFree(y + offset)) return y + offset;
+    if (y - offset >= 16 && isFree(y - offset)) return y - offset;
   }
+  return y;
 }
 
 interface JunctionCardInfo {
@@ -114,7 +130,6 @@ function getPrimaryKeyColumnName(entity: ErdEntity): string {
 }
 
 export const ErdDesigner: React.FC<ErdDesignerProps> = ({
-  dialect,
   language,
   onCreateDatabase,
   onBack,
@@ -127,8 +142,9 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
   const [model, setModel] = useState<ErdModel>(() =>
     activeModel
       ? { entities: activeModel.entities, relations: activeModel.relations }
-      : loadInitialModel()
+      : EMPTY_MODEL
   );
+  const [draft] = useState<ErdModel | null>(() => (activeModel ? null : loadDraft()));
   const [dbName, setDbName] = useState<string>(() => activeModel?.name ?? defaultDbName);
   const [currentModelId, setCurrentModelId] = useState<string | null>(
     () => activeModel?.id ?? null
@@ -137,12 +153,13 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
   const [modelSaved, setModelSaved] = useState(false);
   const [jsonError, setJsonError] = useState<string | null>(null);
 
-  // Relation creator state
-  const [showRelForm, setShowRelForm] = useState(false);
-  const [relFromId, setRelFromId] = useState<string>(() => model.entities[0]?.id ?? '');
-  const [relToId, setRelToId] = useState<string>(() => model.entities[1]?.id ?? model.entities[0]?.id ?? '');
-  const [relCardinality, setRelCardinality] = useState<ErdCardinality>('1:N');
-  const [relLabel, setRelLabel] = useState<string>('');
+  // Drawing tools and connectors
+  const [tool, setTool] = useState<ErdTool>('select');
+  const [linkFromId, setLinkFromId] = useState<string | null>(null);
+  const [pointer, setPointer] = useState<{ x: number; y: number } | null>(null);
+  const [selectedRelationId, setSelectedRelationId] = useState<string | null>(null);
+  const linkDragRef = useRef<string | null>(null);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
 
   // Dragging state
   const dragRef = useRef<{
@@ -172,6 +189,8 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
 
   // Persist to localStorage
   useEffect(() => {
+    // An untouched empty designer must not discard the previous draft
+    if (model.entities.length === 0) return;
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(model));
     } catch {
@@ -179,20 +198,88 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
     }
   }, [model]);
 
-  // Keep relation form entity IDs valid when entities change
+  const cancelLink = () => {
+    linkDragRef.current = null;
+    setLinkFromId(null);
+    setPointer(null);
+  };
+
+  const selectTool = (next: ErdTool) => {
+    cancelLink();
+    setSelectedRelationId(null);
+    setTool(next);
+  };
+
+  /** `childId` receives the foreign key referencing `parentId`. */
+  const connect = (childId: string, parentId: string, cardinality: ErdCardinality) => {
+    const relation: ErdRelation = {
+      id: createId('rel'),
+      fromEntityId: parentId,
+      toEntityId: childId,
+      cardinality,
+    };
+    setModel((prev) => ({ ...prev, relations: [...prev.relations, relation] }));
+    setSelectedRelationId(relation.id);
+  };
+  const connectRef = useRef(connect);
+  connectRef.current = connect;
+  const toolRef = useRef(tool);
+  toolRef.current = tool;
+
+  const canvasPoint = (clientX: number, clientY: number) => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    return { x: clientX - (rect?.left ?? 0), y: clientY - (rect?.top ?? 0) };
+  };
+
+  /** Click on a table while a relationship tool is active. */
+  const handlePickEntity = (entityId: string) => {
+    if (tool === 'select' || tool === 'table') return;
+    if (!linkFromId) {
+      setLinkFromId(entityId);
+      return;
+    }
+    // For n:m the first click names the junction table first; otherwise it receives the key
+    if (tool === 'N:M') connect(entityId, linkFromId, tool);
+    else connect(linkFromId, entityId, tool);
+    cancelLink();
+    setTool('select');
+  };
+
+  const handleStartLink = (e: React.PointerEvent, entityId: string) => {
+    e.preventDefault();
+    linkDragRef.current = entityId;
+    setLinkFromId(entityId);
+    setPointer(canvasPoint(e.clientX, e.clientY));
+  };
+
   useEffect(() => {
-    if (model.entities.length === 0) return;
-    if (!model.entities.some((e) => e.id === relFromId)) {
-      setRelFromId(model.entities[0].id);
-    }
-    if (!model.entities.some((e) => e.id === relToId)) {
-      setRelToId(model.entities[1]?.id ?? model.entities[0].id);
-    }
-  }, [model.entities, relFromId, relToId]);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        cancelLink();
+        setTool('select');
+        setSelectedRelationId(null);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.('input, textarea, select')) return;
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedRelationId) {
+        e.preventDefault();
+        handleDeleteRelation(selectedRelationId);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   // Global pointer drag listeners
   useEffect(() => {
     const handlePointerMove = (e: PointerEvent) => {
+      if (canvasRef.current) {
+        const rect = canvasRef.current.getBoundingClientRect();
+        if (linkDragRef.current) {
+          setPointer({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+        }
+      }
       const drag = dragRef.current;
       if (!drag) return;
       const dx = e.clientX - drag.startX;
@@ -208,8 +295,26 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
       }));
     };
 
-    const handlePointerUp = () => {
+    const handlePointerUp = (e: PointerEvent) => {
       dragRef.current = null;
+      const sourceId = linkDragRef.current;
+      if (!sourceId) return;
+      linkDragRef.current = null;
+      setPointer(null);
+      setLinkFromId(null);
+      if (e.type === 'pointercancel') return;
+      const targetId = document
+        .elementFromPoint(e.clientX, e.clientY)
+        ?.closest('[data-entity-id]')
+        ?.getAttribute('data-entity-id');
+      if (targetId && targetId !== sourceId) {
+        const current = toolRef.current;
+        connectRef.current(
+          sourceId,
+          targetId,
+          current === 'select' || current === 'table' ? '1:N' : current
+        );
+      }
     };
 
     window.addEventListener('pointermove', handlePointerMove);
@@ -223,8 +328,8 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
   }, []);
 
   const generatedSql = useMemo(
-    () => generateSqlFromErd(model.entities, model.relations, dialect),
-    [model.entities, model.relations, dialect]
+    () => generateSqlFromErd(model.entities, model.relations, 'mysql'),
+    [model.entities, model.relations]
   );
 
   const handleStartDrag = (e: React.PointerEvent, entity: ErdEntity) => {
@@ -238,14 +343,14 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
     };
   };
 
-  const handleAddEntity = () => {
+  const handleAddEntity = (position?: { x: number; y: number }) => {
     const idx = model.entities.length + 1;
     const offset = (model.entities.length % 5) * 40;
     const newEntity: ErdEntity = {
       id: createId('ent'),
       name: `tabelle_${idx}`,
-      x: 80 + offset + ((model.entities.length % 3) * 310),
-      y: 80 + offset + (Math.floor(model.entities.length / 3) * 230),
+      x: position ? Math.max(16, Math.round(position.x)) : 60 + offset + ((model.entities.length % 3) * 430),
+      y: position ? Math.max(16, Math.round(position.y)) : 60 + offset + (Math.floor(model.entities.length / 3) * 250),
       columns: [
         {
           id: createId('col'),
@@ -335,37 +440,15 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
     }));
   };
 
-  const handleAddRelation = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!relFromId || !relToId) return;
-    const newRel: ErdRelation = {
-      id: createId('rel'),
-      fromEntityId: relFromId,
-      toEntityId: relToId,
-      cardinality: relCardinality,
-      label: relLabel.trim() || undefined,
-    };
+  const handleUpdateRelation = (relationId: string, patch: Partial<ErdRelation>) => {
     setModel((prev) => ({
       ...prev,
-      relations: [...prev.relations, newRel],
-    }));
-    setRelLabel('');
-    setShowRelForm(false);
-  };
-
-  const handleUpdateRelationCardinality = (
-    relationId: string,
-    cardinality: ErdCardinality
-  ) => {
-    setModel((prev) => ({
-      ...prev,
-      relations: prev.relations.map((r) =>
-        r.id === relationId ? { ...r, cardinality } : r
-      ),
+      relations: prev.relations.map((r) => (r.id === relationId ? { ...r, ...patch } : r)),
     }));
   };
 
   const handleDeleteRelation = (relationId: string) => {
+    setSelectedRelationId(null);
     setModel((prev) => ({
       ...prev,
       relations: prev.relations.filter((r) => r.id !== relationId),
@@ -437,9 +520,16 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
     e.target.value = '';
   };
 
-  const handleReset = () => {
-    setModel(DEFAULT_ERD_MODEL);
+  const replaceModel = (next: ErdModel) => {
+    selectTool('select');
+    setModel(next);
     setJsonError(null);
+  };
+
+  const handleReset = () => {
+    // The cleared diagram stays available as a draft until a new table is added
+    replaceModel(EMPTY_MODEL);
+    setCurrentModelId(null);
   };
 
   const entityMap = useMemo(() => {
@@ -450,8 +540,39 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
     return map;
   }, [model.entities]);
 
+  /** Foreign key columns the relations add to each table, as Workbench shows them. */
+  const foreignKeyRows = useMemo(() => {
+    const { fksByEntityId } = resolveForeignKeys(model.entities, model.relations);
+    const map = new Map<string, { name: string; type: string; relationId: string }[]>();
+    for (const entity of model.entities) {
+      const existing = new Set(
+        entity.columns.map((c) => sanitizeIdentifier(c.name, '').toLowerCase())
+      );
+      map.set(
+        entity.id,
+        (fksByEntityId.get(entity.id) ?? [])
+          .filter((fk) => !existing.has(fk.columnName.toLowerCase()))
+          .map((fk) => ({ name: fk.columnName, type: fk.columnType, relationId: fk.relationId }))
+      );
+    }
+    return map;
+  }, [model.entities, model.relations]);
+
+  /** Column name used by each 1:1 / 1:n relation in its child table. */
+  const fkNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const list of resolveForeignKeys(model.entities, model.relations).fksByEntityId.values()) {
+      for (const fk of list) map.set(fk.relationId, fk.columnName);
+    }
+    return map;
+  }, [model.entities, model.relations]);
+
+  const heightOf = (entity: ErdEntity) =>
+    estimateCardHeight(entity, foreignKeyRows.get(entity.id)?.length ?? 0);
+
   const junctionCards = useMemo<JunctionCardInfo[]>(() => {
     const cards: JunctionCardInfo[] = [];
+    const fkCounts = new Map(Array.from(foreignKeyRows, ([id, rows]) => [id, rows.length]));
     for (const rel of model.relations) {
       if (rel.cardinality !== 'N:M') continue;
       const fromEnt = entityMap.get(rel.fromEntityId);
@@ -465,12 +586,11 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
 
       const isSelfRef = fromEnt.id === toEnt.id;
       const tableName = isSelfRef ? `${fromName}_${fromName}_rel` : `${fromName}_${toName}`;
-      let col1Name = `${fromName}_${fromPk}`;
-      let col2Name = `${toName}_${toPk}`;
-      if (col1Name.toLowerCase() === col2Name.toLowerCase()) {
-        col1Name = `${col1Name}_1`;
-        col2Name = `${col2Name}_2`;
-      }
+      const [col1Name, col2Name] = junctionColumnNames(
+        rel,
+        `${fromName}_${fromPk}`,
+        `${toName}_${toPk}`
+      );
 
       const fromH = estimateCardHeight(fromEnt);
       const toH = estimateCardHeight(toEnt);
@@ -489,6 +609,12 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
         y = Math.max(16, Math.round((fromCenterY + toCenterY) / 2 - JUNCTION_CARD_HEIGHT / 2));
       }
 
+      // Junction tables must not cover any table or another junction table
+      y = freeSpotY(x, y, [
+        ...model.entities.map((e) => ({ x: e.x, y: e.y, width: CARD_WIDTH + 2, height: estimateCardHeight(e, fkCounts.get(e.id) ?? 0) })),
+        ...cards.map((c) => ({ x: c.x, y: c.y, width: JUNCTION_CARD_WIDTH, height: JUNCTION_CARD_HEIGHT })),
+      ]);
+
       cards.push({
         relationId: rel.id,
         tableName,
@@ -502,7 +628,7 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
       });
     }
     return cards;
-  }, [model.relations, entityMap]);
+  }, [model.entities, model.relations, entityMap, foreignKeyRows]);
 
   const junctionMap = useMemo(() => {
     const map = new Map<string, JunctionCardInfo>();
@@ -526,7 +652,7 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
 
   const canvasHeight = useMemo(() => {
     const maxEntityY = model.entities.reduce(
-      (acc, e) => Math.max(acc, e.y + estimateCardHeight(e) + 120),
+      (acc, e) => Math.max(acc, e.y + heightOf(e) + 120),
       620
     );
     const maxJunctionY = junctionCards.reduce(
@@ -534,7 +660,92 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
       620
     );
     return Math.max(620, maxEntityY, maxJunctionY);
-  }, [model.entities, junctionCards]);
+  }, [model.entities, junctionCards, foreignKeyRows]);
+
+  /** Lines between the tables, attached to the key rows they connect. */
+  const obstacles: Rect[] = [
+    ...model.entities.map((e) => ({ x: e.x, y: e.y, width: CARD_WIDTH + 2, height: heightOf(e) + 2 })),
+    ...junctionCards.map((j) => ({ x: j.x, y: j.y, width: JUNCTION_CARD_WIDTH, height: JUNCTION_CARD_HEIGHT })),
+  ];
+  const usedSegments = new Set<string>();
+  const connectors = model.relations.flatMap((rel) => {
+    const parent = entityMap.get(rel.fromEntityId);
+    const child = entityMap.get(rel.toEntityId);
+    if (!parent || !child) return [];
+    const port = (e: ErdEntity, y: number) => ({ x: e.x, width: CARD_WIDTH + 2, y });
+    const pkRow = (e: ErdEntity) => rowCenter(e, Math.max(0, e.columns.findIndex((c) => c.primaryKey)));
+    const title = `${parent.name} – ${child.name} (${rel.cardinality})`;
+    const shared = {
+      title,
+      selected: rel.id === selectedRelationId,
+      onSelect: () => {
+        if (tool === 'select' || tool === 'table') setSelectedRelationId(rel.id);
+      },
+    };
+
+    if (rel.cardinality === 'N:M') {
+      const junction = junctionMap.get(rel.id);
+      if (!junction) return [];
+      return [parent, child].map((entity, index) => {
+        const junctionY =
+          junction.y + 2 + JUNCTION_HEADER_HEIGHT + index * JUNCTION_ROW_HEIGHT + JUNCTION_ROW_HEIGHT / 2;
+        const route = routeConnector(
+          port(entity, pkRow(entity) + (parent === child ? index * 10 : 0)),
+          { x: junction.x, width: JUNCTION_CARD_WIDTH, y: junctionY },
+          obstacles,
+          usedSegments
+        );
+        return (
+          <ErdConnector
+            key={`${rel.id}_${index}`}
+            {...shared}
+            route={route}
+            fromMany={false}
+            toMany
+            dashed
+            label={index === 0 ? rel.label : undefined}
+          />
+        );
+      });
+    }
+
+    const fkIndex = foreignKeyRows.get(child.id)?.findIndex((fk) => fk.relationId === rel.id) ?? -1;
+    // Without a generated row the key lives in one of the table's own columns
+    const columnIndex = child.columns.findIndex(
+      (c) => sanitizeIdentifier(c.name, '').toLowerCase() === fkNames.get(rel.id)?.toLowerCase()
+    );
+    const childRow = fkIndex !== -1 ? child.columns.length + fkIndex : Math.max(0, columnIndex);
+    return [
+      <ErdConnector
+        key={rel.id}
+        {...shared}
+        route={routeConnector(
+          port(parent, pkRow(parent)),
+          port(child, rowCenter(child, childRow)),
+          obstacles,
+          usedSegments
+        )}
+        fromMany={false}
+        toMany={rel.cardinality === '1:N'}
+        label={rel.label}
+      />,
+    ];
+  });
+
+  const linkSource = linkFromId ? entityMap.get(linkFromId) : undefined;
+  const selectedRelation = model.relations.find((r) => r.id === selectedRelationId);
+  const isRelationTool = tool !== 'select' && tool !== 'table';
+  const hint = isRelationTool
+    ? !linkFromId
+      ? tool === 'N:M'
+        ? isDe ? 'Erste Tabelle anklicken' : 'Click the first table'
+        : isDe ? '1. Tabelle anklicken, die den Fremdschlüssel bekommt' : '1. Click the table that gets the foreign key'
+      : tool === 'N:M'
+        ? isDe ? 'Zweite Tabelle anklicken' : 'Click the second table'
+        : isDe ? '2. Referenzierte Tabelle (Primärschlüssel) anklicken' : '2. Click the referenced table (primary key)'
+    : tool === 'table'
+      ? isDe ? 'Auf die Zeichenfläche klicken, um eine Tabelle zu setzen' : 'Click the canvas to place a table'
+      : null;
 
   return (
     <div className="flex flex-col h-full w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
@@ -562,22 +773,13 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
 
           <button
             type="button"
-            onClick={handleAddEntity}
+            onClick={() => handleAddEntity()}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-blue-600 hover:bg-blue-700 text-white transition-colors"
           >
             <Plus className="w-3.5 h-3.5" />
             {isDe ? 'Tabelle hinzufügen' : 'Add Table'}
           </button>
 
-          <button
-            type="button"
-            onClick={() => setShowRelForm((v) => !v)}
-            disabled={model.entities.length === 0}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-40 transition-colors"
-          >
-            <Link2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-            {isDe ? 'Beziehung hinzufügen' : 'Add Relation'}
-          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -617,80 +819,13 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
             type="button"
             onClick={handleReset}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors"
-            title={isDe ? 'Standardmodell wiederherstellen' : 'Reset to default model'}
+            title={isDe ? 'Neues, leeres Modell beginnen' : 'Start a new, empty model'}
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">{isDe ? 'Reset' : 'Reset'}</span>
+            <span className="hidden sm:inline">{isDe ? 'Leeren' : 'Clear'}</span>
           </button>
         </div>
       </div>
-
-      {/* Inline Relation Creator Bar */}
-      {showRelForm && model.entities.length > 0 && (
-        <form
-          onSubmit={handleAddRelation}
-          className="flex flex-wrap items-center gap-2 px-4 py-2 bg-blue-50/80 dark:bg-blue-950/30 border-b border-blue-200 dark:border-blue-900/60 text-xs shrink-0"
-        >
-          <span className="font-semibold text-blue-800 dark:text-blue-300">
-            {isDe ? 'Neue Beziehung:' : 'New Relation:'}
-          </span>
-          <select
-            value={relFromId}
-            onChange={(e) => setRelFromId(e.target.value)}
-            className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-          >
-            {model.entities.map((ent) => (
-              <option key={ent.id} value={ent.id}>
-                {ent.name}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={relCardinality}
-            onChange={(e) => setRelCardinality(e.target.value as ErdCardinality)}
-            className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-semibold text-xs"
-          >
-            <option value="1:1">1:1</option>
-            <option value="1:N">1:N</option>
-            <option value="N:M">N:M</option>
-          </select>
-
-          <select
-            value={relToId}
-            onChange={(e) => setRelToId(e.target.value)}
-            className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-          >
-            {model.entities.map((ent) => (
-              <option key={ent.id} value={ent.id}>
-                {ent.name}
-              </option>
-            ))}
-          </select>
-
-          <input
-            type="text"
-            value={relLabel}
-            onChange={(e) => setRelLabel(e.target.value)}
-            placeholder={isDe ? 'Label (optional, z.B. schreibt)' : 'Label (optional)'}
-            className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs w-44"
-          />
-
-          <button
-            type="submit"
-            className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-medium"
-          >
-            {isDe ? 'Verbinden' : 'Connect'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowRelForm(false)}
-            className="px-2 py-1 rounded text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800"
-          >
-            {isDe ? 'Abbrechen' : 'Cancel'}
-          </button>
-        </form>
-      )}
 
       {jsonError && (
         <div className="px-4 py-1.5 bg-red-50 dark:bg-red-950/40 border-b border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
@@ -700,273 +835,205 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
 
       {/* Main Split: Canvas + Live SQL Panel */}
       <div className="flex flex-col lg:flex-row flex-1 min-h-0 overflow-hidden">
+        <ErdToolPalette isDe={isDe} tool={tool} onSelect={selectTool} />
+
         {/* Interactive ER Canvas */}
-        <div className="flex-1 overflow-auto bg-graph-paper relative min-h-[360px]">
+        <div className="flex-1 flex flex-col min-w-0 min-h-[360px] relative">
+          {hint && (
+            <div className="px-3 py-1.5 text-xs font-medium bg-blue-600 text-white shrink-0">
+              {hint} · Esc {isDe ? 'bricht ab' : 'cancels'}
+            </div>
+          )}
+
+          {selectedRelation && (
+            <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs bg-blue-50 dark:bg-blue-950/40 border-b border-blue-200 dark:border-blue-900 shrink-0">
+              <span className="font-mono font-semibold">
+                {entityMap.get(selectedRelation.fromEntityId)?.name} – {entityMap.get(selectedRelation.toEntityId)?.name}
+              </span>
+              {(['1:1', '1:N', 'N:M'] as ErdCardinality[]).map((cardinality) => (
+                <button
+                  key={cardinality}
+                  type="button"
+                  aria-pressed={selectedRelation.cardinality === cardinality}
+                  onClick={() => handleUpdateRelation(selectedRelation.id, { cardinality })}
+                  className={`px-2 py-0.5 rounded border font-mono font-semibold cursor-pointer ${
+                    selectedRelation.cardinality === cardinality
+                      ? 'border-blue-600 bg-blue-600 text-white'
+                      : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900'
+                  }`}
+                >
+                  {cardinality.toLowerCase()}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() =>
+                  handleUpdateRelation(selectedRelation.id, {
+                    fromEntityId: selectedRelation.toEntityId,
+                    toEntityId: selectedRelation.fromEntityId,
+                    // A custom key name belongs to the old target; n:m names move with their tables
+                    fkName: selectedRelation.cardinality === 'N:M' ? selectedRelation.fkName2 : undefined,
+                    fkName2: selectedRelation.cardinality === 'N:M' ? selectedRelation.fkName : undefined,
+                  })
+                }
+                className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 cursor-pointer"
+              >
+                {isDe ? 'Richtung tauschen' : 'Swap direction'}
+              </button>
+              {selectedRelation.cardinality === 'N:M' ? (
+                (() => {
+                  const junction = junctionMap.get(selectedRelation.id);
+                  if (!junction) return null;
+                  return ([['fkName', junction.col1Name], ['fkName2', junction.col2Name]] as const).map(
+                    ([field, name], index) => (
+                      <label key={`${selectedRelation.id}_${field}`} className="flex items-center gap-1">
+                        FK {index + 1}:
+                        <CommitInput
+                          value={name}
+                          onCommit={(next) => handleUpdateRelation(selectedRelation.id, { [field]: next || undefined })}
+                          className="w-36 px-2 py-0.5 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        />
+                      </label>
+                    )
+                  );
+                })()
+              ) : (
+                <label key={selectedRelation.id} className="flex items-center gap-1">
+                  {isDe ? 'Fremdschlüssel:' : 'Foreign key:'}
+                  <CommitInput
+                    value={fkNames.get(selectedRelation.id) ?? ''}
+                    onCommit={(next) => handleUpdateRelation(selectedRelation.id, { fkName: next || undefined })}
+                    className="w-40 px-2 py-0.5 font-mono rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                  />
+                </label>
+              )}
+              <input
+                type="text"
+                value={selectedRelation.label ?? ''}
+                onChange={(e) => handleUpdateRelation(selectedRelation.id, { label: e.target.value || undefined })}
+                placeholder={isDe ? 'Beschriftung (optional)' : 'Label (optional)'}
+                aria-label={isDe ? 'Beschriftung' : 'Label'}
+                className="w-40 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+              <button
+                type="button"
+                onClick={() => handleDeleteRelation(selectedRelation.id)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-medium cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" />
+                {isDe ? 'Beziehung löschen' : 'Delete relationship'}
+              </button>
+            </div>
+          )}
+
+          {model.entities.length === 0 && (
+            <div className="absolute inset-x-0 top-24 z-10 flex flex-col items-center gap-3 px-4 text-center pointer-events-none">
+              <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                {isDe ? 'Leeres ER-Modell' : 'Empty ER model'}
+              </p>
+              <div className="flex flex-wrap justify-center gap-2 pointer-events-auto">
+                <button
+                  type="button"
+                  onClick={() => handleAddEntity()}
+                  className="px-3 py-1.5 text-xs font-semibold rounded-md bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
+                >
+                  {isDe ? 'Erste Tabelle anlegen' : 'Create first table'}
+                </button>
+                {draft && (
+                  <button
+                    type="button"
+                    onClick={() => replaceModel(draft)}
+                    className="px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 cursor-pointer"
+                  >
+                    {isDe ? 'Letzten Entwurf wiederherstellen' : 'Restore last draft'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => replaceModel(DEFAULT_ERD_MODEL)}
+                  className="px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 cursor-pointer"
+                >
+                  {isDe ? 'Beispiel laden' : 'Load example'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="flex-1 overflow-auto bg-graph-paper">
           <div
-            className="relative"
+            ref={canvasRef}
+            data-testid="erd-canvas"
+            className={`relative ${tool === 'table' ? 'cursor-crosshair' : ''}`}
             style={{ width: `${canvasWidth}px`, height: `${canvasHeight}px` }}
+            onClick={(e) => {
+              const onBackground = e.target === e.currentTarget || (e.target as Element).tagName === 'svg';
+              if (!onBackground) return;
+              if (tool === 'table') {
+                handleAddEntity(canvasPoint(e.clientX, e.clientY));
+                setTool('select');
+              }
+              setSelectedRelationId(null);
+            }}
           >
             {/* SVG Relationship Lines */}
             <svg
-              className="absolute inset-0 pointer-events-none"
+              className="absolute inset-0"
               width={canvasWidth}
               height={canvasHeight}
             >
-              {model.relations.map((rel) => {
-                const fromEnt = entityMap.get(rel.fromEntityId);
-                const toEnt = entityMap.get(rel.toEntityId);
-                if (!fromEnt || !toEnt) return null;
-
-                const fromH = estimateCardHeight(fromEnt);
-                const toH = estimateCardHeight(toEnt);
-
-                // N:M relation routed through the visual junction table card (1 -> N / N <- 1)
-                if (rel.cardinality === 'N:M') {
-                  const junction = junctionMap.get(rel.id);
-                  if (!junction) return null;
-
-                  const jCenterX = junction.x + JUNCTION_CARD_WIDTH / 2;
-                  const jCenterY = junction.y + JUNCTION_CARD_HEIGHT / 2;
-
-                  const renderSegment = (
-                    ent: ErdEntity,
-                    entH: number,
-                    keySuffix: string,
-                    yOffset: number
-                  ) => {
-                    const entCenterX = ent.x + CARD_WIDTH / 2;
-                    const entCenterY = ent.y + entH / 2 + yOffset;
-                    const entOnLeft = entCenterX <= jCenterX;
-                    const x1 = entOnLeft ? ent.x + CARD_WIDTH : ent.x;
-                    const y1 = entCenterY;
-                    const x2 = entOnLeft ? junction.x : junction.x + JUNCTION_CARD_WIDTH;
-                    const y2 = jCenterY + yOffset;
-                    const dx = Math.max(40, Math.abs(x2 - x1) * 0.45);
-                    const c1x = entOnLeft ? x1 + dx : x1 - dx;
-                    const c2x = entOnLeft ? x2 - dx : x2 + dx;
-                    const d = `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}`;
-                    const b1x = entOnLeft ? x1 + 16 : x1 - 16;
-                    const b2x = entOnLeft ? x2 - 16 : x2 + 16;
-
-                    return (
-                      <g key={`${rel.id}_${keySuffix}`}>
-                        <path
-                          d={d}
-                          fill="none"
-                          stroke="currentColor"
-                          className="text-violet-400 dark:text-violet-500"
-                          strokeWidth={2}
-                          strokeDasharray="5 3"
-                        />
-                        <g transform={`translate(${b1x}, ${y1})`}>
-                          <rect
-                            x={-11}
-                            y={-10}
-                            width={22}
-                            height={20}
-                            rx={5}
-                            className="fill-blue-600"
-                          />
-                          <text
-                            textAnchor="middle"
-                            dominantBaseline="central"
-                            className="fill-white text-[11px] font-mono font-bold"
-                          >
-                            1
-                          </text>
-                        </g>
-                        <g transform={`translate(${b2x}, ${y2})`}>
-                          <rect
-                            x={-11}
-                            y={-10}
-                            width={22}
-                            height={20}
-                            rx={5}
-                            className="fill-violet-600"
-                          />
-                          <text
-                            textAnchor="middle"
-                            dominantBaseline="central"
-                            className="fill-white text-[11px] font-mono font-bold"
-                          >
-                            N
-                          </text>
-                        </g>
-                      </g>
-                    );
-                  };
-
-                  const isSelfRef = fromEnt.id === toEnt.id;
-                  return (
-                    <g key={rel.id}>
-                      {renderSegment(fromEnt, fromH, 'from', isSelfRef ? -16 : 0)}
-                      {renderSegment(toEnt, toH, 'to', isSelfRef ? 16 : 0)}
-                    </g>
-                  );
-                }
-
-                // Self-referencing loop (1:1 or 1:N)
-                if (fromEnt.id === toEnt.id) {
-                  const x = fromEnt.x + CARD_WIDTH;
-                  const y1 = fromEnt.y + 30;
-                  const y2 = fromEnt.y + Math.min(fromH - 20, 80);
-                  const d = `M ${x} ${y1} C ${x + 70} ${y1 - 20}, ${x + 70} ${y2 + 20}, ${x} ${y2}`;
-                  const labels = getCardinalityLabels(rel.cardinality);
-                  return (
-                    <g key={rel.id}>
-                      <path
-                        d={d}
-                        fill="none"
-                        stroke="currentColor"
-                        className="text-blue-500 dark:text-blue-400"
-                        strokeWidth={2}
-                      />
-                      <g transform={`translate(${x + 14}, ${y1 - 6})`}>
-                        <rect
-                          x={-11}
-                          y={-10}
-                          width={22}
-                          height={20}
-                          rx={5}
-                          className="fill-blue-600"
-                        />
-                        <text
-                          textAnchor="middle"
-                          dominantBaseline="central"
-                          className="fill-white text-[11px] font-mono font-bold"
-                        >
-                          {labels.from}
-                        </text>
-                      </g>
-                      <g transform={`translate(${x + 14}, ${y2 + 6})`}>
-                        <rect
-                          x={-11}
-                          y={-10}
-                          width={22}
-                          height={20}
-                          rx={5}
-                          className="fill-emerald-600"
-                        />
-                        <text
-                          textAnchor="middle"
-                          dominantBaseline="central"
-                          className="fill-white text-[11px] font-mono font-bold"
-                        >
-                          {labels.to}
-                        </text>
-                      </g>
-                    </g>
-                  );
-                }
-
-                const fromCenterX = fromEnt.x + CARD_WIDTH / 2;
-                const fromCenterY = fromEnt.y + fromH / 2;
-                const toCenterX = toEnt.x + CARD_WIDTH / 2;
-                const toCenterY = toEnt.y + toH / 2;
-
-                const fromOnLeft = fromCenterX <= toCenterX;
-                const x1 = fromOnLeft ? fromEnt.x + CARD_WIDTH : fromEnt.x;
-                const y1 = fromCenterY;
-                const x2 = fromOnLeft ? toEnt.x : toEnt.x + CARD_WIDTH;
-                const y2 = toCenterY;
-
-                const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
-                const c1x = fromOnLeft ? x1 + dx : x1 - dx;
-                const c2x = fromOnLeft ? x2 - dx : x2 + dx;
-                const pathD = `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}`;
-
-                const badge1X = fromOnLeft ? x1 + 16 : x1 - 16;
-                const badge2X = fromOnLeft ? x2 - 16 : x2 + 16;
-                const midX = (x1 + x2) / 2;
-                const midY = (y1 + y2) / 2;
-                const labels = getCardinalityLabels(rel.cardinality);
-
-                return (
-                  <g key={rel.id}>
-                    <path
-                      d={pathD}
-                      fill="none"
-                      stroke="currentColor"
-                      className="text-slate-400 dark:text-slate-500"
-                      strokeWidth={2}
-                    />
-                    {/* From cardinality badge */}
-                    <g transform={`translate(${badge1X}, ${y1})`}>
-                      <rect
-                        x={-11}
-                        y={-10}
-                        width={22}
-                        height={20}
-                        rx={5}
-                        className="fill-blue-600"
-                      />
-                      <text
-                        textAnchor="middle"
-                        dominantBaseline="central"
-                        className="fill-white text-[11px] font-mono font-bold"
-                      >
-                        {labels.from}
-                      </text>
-                    </g>
-                    {/* To cardinality badge */}
-                    <g transform={`translate(${badge2X}, ${y2})`}>
-                      <rect
-                        x={-11}
-                        y={-10}
-                        width={22}
-                        height={20}
-                        rx={5}
-                        className="fill-emerald-600"
-                      />
-                      <text
-                        textAnchor="middle"
-                        dominantBaseline="central"
-                        className="fill-white text-[11px] font-mono font-bold"
-                      >
-                        {labels.to}
-                      </text>
-                    </g>
-                    {/* Optional middle label */}
-                    {rel.label && (
-                      <g transform={`translate(${midX}, ${midY})`}>
-                        <rect
-                          x={-(rel.label.length * 3.5 + 10)}
-                          y={-10}
-                          width={rel.label.length * 7 + 20}
-                          height={20}
-                          rx={10}
-                          className="fill-white dark:fill-slate-900 stroke-slate-300 dark:stroke-slate-700"
-                          strokeWidth={1}
-                        />
-                        <text
-                          textAnchor="middle"
-                          dominantBaseline="central"
-                          className="fill-slate-700 dark:fill-slate-200 text-[11px] font-medium"
-                        >
-                          {rel.label}
-                        </text>
-                      </g>
-                    )}
-                  </g>
-                );
-              })}
+              {connectors}
+              {linkSource && pointer && (
+                <line
+                  x1={linkSource.x + CARD_WIDTH / 2}
+                  y1={linkSource.y + CARD_HEADER_HEIGHT / 2}
+                  x2={pointer.x}
+                  y2={pointer.y}
+                  stroke="#2563eb"
+                  strokeWidth={2}
+                  strokeDasharray="6 4"
+                  pointerEvents="none"
+                />
+              )}
             </svg>
 
             {/* Draggable Entity Cards */}
             {model.entities.map((entity) => (
               <div
                 key={entity.id}
+                data-entity-id={entity.id}
                 style={{
                   left: `${entity.x}px`,
                   top: `${entity.y}px`,
-                  width: `${CARD_WIDTH}px`,
+                  width: `${CARD_WIDTH + 2}px`,
                 }}
-                className="absolute rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-md overflow-hidden"
+                className={`group absolute rounded-lg border bg-white dark:bg-slate-900 shadow-md ${
+                  linkFromId === entity.id
+                    ? 'border-blue-600 ring-2 ring-blue-500/50'
+                    : 'border-slate-300 dark:border-slate-700'
+                }`}
               >
+                {isRelationTool && (
+                  <button
+                    type="button"
+                    onClick={() => handlePickEntity(entity.id)}
+                    aria-label={isDe ? `Tabelle ${entity.name} verbinden` : `Connect table ${entity.name}`}
+                    className="absolute inset-0 z-20 rounded-lg cursor-crosshair hover:bg-blue-500/10 hover:ring-2 hover:ring-blue-500"
+                  />
+                )}
+                {[-7, CARD_WIDTH - 7].map((left) => (
+                  <span
+                    key={left}
+                    onPointerDown={(e) => handleStartLink(e, entity.id)}
+                    title={isDe ? 'Auf eine andere Tabelle ziehen, um eine Beziehung zu erstellen' : 'Drag onto another table to create a relationship'}
+                    style={{ left, top: CARD_HEADER_HEIGHT / 2 - 7, touchAction: 'none' }}
+                    className="absolute z-10 w-3.5 h-3.5 rounded-full border-2 border-white dark:border-slate-900 bg-blue-600 cursor-crosshair opacity-60 group-hover:opacity-100 hover:scale-125 transition"
+                  />
+                ))}
                 {/* Card Header (Drag Handle) */}
                 <div
                   onPointerDown={(e) => handleStartDrag(e, entity)}
-                  className="flex items-center justify-between gap-1.5 px-2.5 py-2 bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 cursor-grab active:cursor-grabbing select-none"
+                  style={{ height: CARD_HEADER_HEIGHT, touchAction: 'none' }}
+                  className="flex items-center justify-between gap-1.5 px-2.5 rounded-t-lg bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 cursor-grab active:cursor-grabbing select-none"
                 >
                   <div className="flex items-center gap-1.5 flex-1 min-w-0">
                     <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -996,7 +1063,8 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
                   {entity.columns.map((col) => (
                     <div
                       key={col.id}
-                      className="flex items-center gap-1 px-2 py-1 text-[11px] hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                      style={{ height: CARD_ROW_HEIGHT }}
+                      className="flex items-center gap-1 px-2 text-[11px] hover:bg-slate-50 dark:hover:bg-slate-800/40"
                     >
                       <button
                         type="button"
@@ -1103,10 +1171,38 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
                       </button>
                     </div>
                   ))}
+                  {(foreignKeyRows.get(entity.id) ?? []).map((fk) => (
+                    <div
+                      key={fk.relationId}
+                      onFocus={() => setSelectedRelationId(fk.relationId)}
+                      style={{ height: CARD_ROW_HEIGHT }}
+                      title={isDe ? 'Fremdschlüssel aus einer Beziehung' : 'Foreign key created by a relationship'}
+                      className="flex items-center gap-2 px-2 text-[11px] bg-emerald-50/70 dark:bg-emerald-950/30"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelectedRelationId(fk.relationId)}
+                        title={isDe ? 'Beziehung auswählen' : 'Select relationship'}
+                        className="px-1 py-0.5 rounded font-mono text-[9px] font-bold bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300 cursor-pointer"
+                      >
+                        FK
+                      </button>
+                      <CommitInput
+                        value={fk.name}
+                        onCommit={(name) => handleUpdateRelation(fk.relationId, { fkName: name || undefined })}
+                        aria-label={isDe ? 'Name des Fremdschlüssels' : 'Foreign key name'}
+                        className="flex-1 min-w-0 bg-transparent font-mono rounded px-1 py-0.5 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                      <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">{fk.type}</span>
+                    </div>
+                  ))}
                 </div>
 
                 {/* Card Footer */}
-                <div className="px-2 py-1.5 bg-slate-50 dark:bg-slate-950/40 border-t border-slate-100 dark:border-slate-800">
+                <div
+                  style={{ height: CARD_FOOTER_HEIGHT }}
+                  className="flex items-center px-2 rounded-b-lg bg-slate-50 dark:bg-slate-950/40 border-t border-slate-100 dark:border-slate-800"
+                >
                   <button
                     type="button"
                     onClick={() => handleAddColumn(entity.id)}
@@ -1130,7 +1226,10 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
                 }}
                 className="absolute rounded-lg border-2 border-violet-400/80 dark:border-violet-500/70 bg-violet-50/95 dark:bg-violet-950/90 shadow-md overflow-hidden"
               >
-                <div className="px-2.5 py-1.5 bg-violet-100/90 dark:bg-violet-900/60 border-b border-violet-200 dark:border-violet-800">
+                <div
+                  style={{ height: JUNCTION_HEADER_HEIGHT }}
+                  className="px-2.5 py-1.5 overflow-hidden bg-violet-100/90 dark:bg-violet-900/60 border-b border-violet-200 dark:border-violet-800"
+                >
                   <div className="flex items-center justify-between gap-1.5 mb-0.5">
                     <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide bg-violet-600 text-white">
                       {isDe ? 'N:M Zwischentabelle' : 'N:M Junction Table'}
@@ -1153,15 +1252,23 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
                   {[junction.col1Name, junction.col2Name].map((colName, idx) => (
                     <div
                       key={`${junction.relationId}_col_${idx}`}
-                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                      style={{ height: JUNCTION_ROW_HEIGHT }}
+                      className="flex items-center justify-between gap-2 px-2.5 text-[11px]"
                     >
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
                         <span className="px-1 py-0.5 rounded font-mono text-[9px] font-bold bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 shrink-0">
                           PK / FK
                         </span>
-                        <span className="font-mono text-slate-800 dark:text-slate-100 truncate">
-                          {colName}
-                        </span>
+                        <CommitInput
+                          value={colName}
+                          onCommit={(name) =>
+                            handleUpdateRelation(junction.relationId, {
+                              [idx === 0 ? 'fkName' : 'fkName2']: name || undefined,
+                            })
+                          }
+                          aria-label={isDe ? 'Name des Fremdschlüssels' : 'Foreign key name'}
+                          className="flex-1 min-w-0 bg-transparent font-mono text-slate-800 dark:text-slate-100 rounded px-1 focus:outline-none focus:ring-1 focus:ring-violet-500"
+                        />
                       </div>
                       <span className="font-mono text-[10px] text-violet-700 dark:text-violet-300 shrink-0">
                         INT
@@ -1172,66 +1279,18 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
               </div>
             ))}
           </div>
+          </div>
         </div>
 
         {/* Right / Bottom Live SQL & Relations Panel */}
         <aside className="w-full lg:w-[390px] xl:w-[430px] h-72 lg:h-full flex flex-col border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0">
-          {/* Relations List */}
-          {model.relations.length > 0 && (
-            <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 max-h-36 overflow-y-auto">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
-                {isDe ? 'Beziehungen' : 'Relations'} ({model.relations.length})
-              </div>
-              <div className="space-y-1">
-                {model.relations.map((rel) => {
-                  const fromName = entityMap.get(rel.fromEntityId)?.name ?? '?';
-                  const toName = entityMap.get(rel.toEntityId)?.name ?? '?';
-                  return (
-                    <div
-                      key={rel.id}
-                      className="flex items-center justify-between gap-2 text-xs px-2 py-1 rounded bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/70"
-                    >
-                      <span className="font-mono truncate">
-                        {fromName} → {toName}
-                      </span>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <select
-                          value={rel.cardinality}
-                          onChange={(e) =>
-                            handleUpdateRelationCardinality(
-                              rel.id,
-                              e.target.value as ErdCardinality
-                            )
-                          }
-                          className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 font-mono text-[11px]"
-                        >
-                          <option value="1:1">1:1</option>
-                          <option value="1:N">1:N</option>
-                          <option value="N:M">N:M</option>
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteRelation(rel.id)}
-                          className="p-0.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400"
-                          title={isDe ? 'Beziehung löschen' : 'Delete relation'}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
           {/* Live SQL Header */}
           <div className="flex items-center justify-between px-3.5 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40">
             <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
               {isDe ? 'Live-SQL-Vorschau' : 'Live SQL Preview'}
             </span>
             <span className="px-2 py-0.5 rounded text-[10px] font-mono font-semibold uppercase bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
-              {dialect}
+              MySQL
             </span>
           </div>
 

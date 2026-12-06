@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   ChevronRight,
-  ChevronLeft,
   Copy,
   Check,
   CornerDownLeft,
@@ -15,10 +14,13 @@ import {
 import { CHEAT_SHEET_ITEMS } from '../data/cheatSheet';
 import { CustomSnippet } from '../types/sql';
 import { Language, getTranslations, localizeText } from '../i18n/translations';
+import { useStoredState } from '../utils/useStoredState';
 
 interface CheatSheetSidebarProps {
   language: Language;
   onInsertText: (text: string) => void;
+  collapsed: boolean;
+  onCollapsedChange: (collapsed: boolean) => void;
 }
 
 const SNIPPETS_STORAGE_KEY = 'sql-trainer-custom-snippets';
@@ -37,10 +39,11 @@ function loadCustomSnippets(): CustomSnippet[] {
 export const CheatSheetSidebar: React.FC<CheatSheetSidebarProps> = ({
   language,
   onInsertText,
+  collapsed,
+  onCollapsedChange,
 }) => {
   const t = getTranslations(language);
-  const [collapsed, setCollapsed] = useState(false);
-  const [width, setWidth] = useState(288);
+  const [width, setWidth] = useStoredState('helpWidth', 288);
   const [search, setSearch] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [openHelpId, setOpenHelpId] = useState<string | null>(null);
@@ -77,7 +80,7 @@ export const CheatSheetSidebar: React.FC<CheatSheetSidebarProps> = ({
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, []);
+  }, [setWidth]);
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -129,26 +132,8 @@ export const CheatSheetSidebar: React.FC<CheatSheetSidebarProps> = ({
     );
   });
 
-  if (collapsed) {
-    return (
-      <div className="flex flex-col items-center py-2 px-1 border-l border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 shrink-0">
-        <button
-          type="button"
-          onClick={() => setCollapsed(false)}
-          title={t.cheatsheet.title}
-          className="p-1.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
-        >
-          <ChevronLeft className="w-4 h-4" />
-        </button>
-        <span
-          className="mt-4 text-[10px] font-semibold tracking-wider uppercase text-slate-400 dark:text-slate-500"
-          style={{ writingMode: 'vertical-rl' }}
-        >
-          {t.cheatsheet.title}
-        </span>
-      </div>
-    );
-  }
+  // Reopened from the editor toolbar
+  if (collapsed) return null;
 
   return (
     <aside
@@ -172,7 +157,7 @@ export const CheatSheetSidebar: React.FC<CheatSheetSidebarProps> = ({
         </div>
         <button
           type="button"
-          onClick={() => setCollapsed(true)}
+          onClick={() => onCollapsedChange(true)}
           title={t.controls.close}
           className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors"
         >

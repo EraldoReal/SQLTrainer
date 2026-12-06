@@ -1,3 +1,5 @@
+import type { QueryTab } from './queryTabs';
+
 export interface SavedDatabaseProject {
   id: string;
   name: string;
@@ -9,6 +11,9 @@ export interface SavedDatabaseProject {
   source: 'empty' | 'erd' | 'clone' | 'import';
   binary: Uint8Array;
   lastSql: string;
+  /** Query tabs of this database; older projects only have `lastSql`. */
+  tabs?: QueryTab[];
+  activeTabId?: string;
 }
 
 const DB_NAME = 'sql-trainer-projects';
@@ -25,6 +30,7 @@ function cloneProject(project: SavedDatabaseProject): SavedDatabaseProject {
   return {
     ...project,
     tableNames: [...project.tableNames],
+    ...(project.tabs ? { tabs: project.tabs.map((tab) => ({ ...tab })) } : {}),
     binary: new Uint8Array(project.binary),
   };
 }

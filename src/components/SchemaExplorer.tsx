@@ -9,9 +9,13 @@ import {
   Network,
   ListTree,
   Plus,
+  Search,
+  ChevronsDownUp,
+  ChevronsUpDown,
 } from 'lucide-react';
 import { TableSchema } from '../types/sql';
 import { Language, getTranslations, localizeText } from '../i18n/translations';
+import { buttonGhost, textInput } from './ui/styles';
 
 const STARTER_TABLE_SQL = `CREATE TABLE produkte (
   id INTEGER PRIMARY KEY,
@@ -44,8 +48,21 @@ export const SchemaExplorer: React.FC<SchemaExplorerProps> = ({
   const [viewMode, setViewMode] = useState<'tree' | 'erd'>('tree');
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
 
+  const [search, setSearch] = useState('');
+  const query = search.trim().toLowerCase();
+  const visibleTables = schema.filter(
+    (table) =>
+      !query ||
+      table.name.toLowerCase().includes(query) ||
+      table.columns.some((col) => col.name.toLowerCase().includes(query))
+  );
+
+  // Large schemas start collapsed so the table names stay scannable
   const isExpanded = (tableName: string) =>
-    expandedTables[tableName] !== undefined ? expandedTables[tableName] : true;
+    query !== '' || (expandedTables[tableName] ?? schema.length <= 5);
+  const anyOpen = schema.some((table) => isExpanded(table.name));
+  const setAll = (open: boolean) =>
+    setExpandedTables(Object.fromEntries(schema.map((table) => [table.name, open])));
 
   const toggleTable = (tableName: string) => {
     setExpandedTables((prev) => ({
@@ -97,8 +114,37 @@ export const SchemaExplorer: React.FC<SchemaExplorerProps> = ({
         </div>
       </div>
 
+      {schema.length > 0 && viewMode === 'tree' && (
+        <div className="flex items-center gap-1 p-1.5 border-b border-slate-200 dark:border-slate-800">
+          <div className="relative flex-1 min-w-0">
+            <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => e.key === 'Escape' && setSearch('')}
+              aria-label={localizeText(language, 'Tabellen und Spalten filtern', 'Filter tables and columns')}
+              placeholder={localizeText(language, 'Filtern…', 'Filter…')}
+              className={`${textInput} w-full pl-7`}
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => setAll(!anyOpen)}
+            title={
+              anyOpen
+                ? localizeText(language, 'Alle einklappen', 'Collapse all')
+                : localizeText(language, 'Alle ausklappen', 'Expand all')
+            }
+            className={buttonGhost}
+          >
+            {anyOpen ? <ChevronsDownUp className="w-3.5 h-3.5" /> : <ChevronsUpDown className="w-3.5 h-3.5" />}
+          </button>
+        </div>
+      )}
+
       {/* Body */}
-      <div className="flex-1 overflow-y-auto p-2">
+      <div className="flex-1 overflow-y-auto p-1.5">
         {schema.length === 0 ? (
           <div className="flex flex-col items-center justify-center text-center px-3 py-6 gap-2.5 rounded-lg border border-dashed border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-950/30 m-1">
             <div className="w-8 h-8 rounded-full bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center">
@@ -124,15 +170,20 @@ export const SchemaExplorer: React.FC<SchemaExplorerProps> = ({
             )}
           </div>
         ) : viewMode === 'tree' ? (
-          <div className="space-y-1.5">
-            {schema.map((table) => {
+          <div>
+            {visibleTables.length === 0 && (
+              <p className="px-2 py-3 text-[11px] text-center text-slate-500">
+                {localizeText(language, 'Keine Treffer.', 'No matches.')}
+              </p>
+            )}
+            {visibleTables.map((table) => {
               const open = isExpanded(table.name);
               return (
                 <div
                   key={table.name}
-                  className="rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden"
+                  className="group/table"
                 >
-                  <div className="flex items-center justify-between px-2 py-1.5 bg-slate-50/70 dark:bg-slate-800/40 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 transition-colors">
+                  <div className="flex items-center justify-between h-7 px-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">
                     <div className="flex items-center gap-1 min-w-0 flex-1">
                       <button
                         type="button"
@@ -171,7 +222,7 @@ export const SchemaExplorer: React.FC<SchemaExplorerProps> = ({
                   </div>
 
                   {open && (
-                    <div className="divide-y divide-slate-100 dark:divide-slate-800/70 border-t border-slate-200/70 dark:border-slate-800">
+                    <div className="ml-3 pl-1.5 mb-1 border-l border-slate-200 dark:border-slate-800">
                       {table.columns.map((col) => (
                         <button
                           key={col.name}
@@ -182,7 +233,7 @@ export const SchemaExplorer: React.FC<SchemaExplorerProps> = ({
                             `Spalte „${col.name}“ einfügen`,
                             `Insert column "${col.name}"`
                           )}
-                          className="w-full flex items-center justify-between gap-1.5 px-2.5 py-1 text-left hover:bg-blue-50/50 dark:hover:bg-blue-950/20 transition-colors group"
+                          className="w-full flex items-center justify-between gap-1.5 h-6 px-1.5 rounded text-left hover:bg-blue-50 dark:hover:bg-blue-950/40 transition-colors group"
                         >
                           <div className="flex items-center gap-1.5 min-w-0">
                             {col.primaryKey ? (

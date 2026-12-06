@@ -9,8 +9,10 @@ import type {
 import {
   preprocessMySqlQuery,
   registerMySqlFunctions,
+  splitMySqlScript,
   splitSqlStatements,
 } from './mysqlCompat';
+import { alterMySqlTable } from './mysqlAlter';
 
 let cachedSqlJsPromise: Promise<SqlJsStatic> | null = null;
 
@@ -117,21 +119,40 @@ export class SqlEngine {
     }
     // Build the new database first so a failing script never destroys the current one.
     const next = createDatabase(this.sqlJs);
+    let current = '';
     try {
-      const statements = splitSqlStatements(sql, dialect === 'mysql');
+      const statements =
+        dialect === 'mysql' ? splitMySqlScript(sql) : splitSqlStatements(sql, false);
+      // Dumps create and fill tables in any order, so keys are only enforced afterwards.
+      next.run('PRAGMA foreign_keys = OFF;');
+      let inTransaction = false;
       for (const stmt of statements) {
-        if (dialect === 'mysql') {
-          const preprocessed = preprocessMySqlQuery(stmt, this.dbName);
-          if (preprocessed.type === 'sql') {
-            next.run(preprocessed.sql);
-          }
-        } else {
+        current = stmt;
+        if (dialect !== 'mysql') {
           next.run(stmt);
+          continue;
         }
+        const preprocessed = preprocessMySqlQuery(stmt, this.dbName);
+        if (preprocessed.type === 'alter') {
+          alterMySqlTable(next, preprocessed.table, preprocessed.body);
+          inTransaction = false;
+          next.run('PRAGMA foreign_keys = OFF;');
+          continue;
+        }
+        if (preprocessed.type !== 'sql') continue;
+        // With autocommit disabled, dumps send COMMIT without a matching BEGIN
+        if (/^COMMIT\b/i.test(preprocessed.sql.trim()) && !inTransaction) continue;
+        next.run(preprocessed.sql);
+        if (/^BEGIN\b/i.test(preprocessed.sql.trim())) inTransaction = true;
+        if (/^(?:COMMIT|ROLLBACK)\b/i.test(preprocessed.sql.trim())) inTransaction = false;
       }
+      if (inTransaction) next.run('COMMIT;');
+      next.run('PRAGMA foreign_keys = ON;');
     } catch (err) {
       next.close();
-      throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      const excerpt = current.length > 160 ? `${current.slice(0, 160)}…` : current;
+      throw new Error(excerpt ? `${message}\n\n${excerpt}` : message);
     }
     if (this.db) {
       this.db.close();
@@ -199,23 +220,37 @@ export class SqlEngine {
 
   public execute(sql: string, dialect: SqlDialect = 'sqlite'): QueryResult[] {
     const db = this.ensureDb();
-    const statements = splitSqlStatements(sql, dialect === 'mysql');
+    const statements =
+      dialect === 'mysql' ? splitMySqlScript(sql) : splitSqlStatements(sql, false);
     const results: QueryResult[] = [];
+    // A pasted dump disables key checks inside a conditional comment
+    const isDump =
+      dialect === 'mysql' && /\/\*!\d+\s+SET\b[^;]*\bFOREIGN_KEY_CHECKS\s*=\s*0/i.test(sql);
+    if (isDump) db.run('PRAGMA foreign_keys = OFF;');
 
-    for (const stmt of statements) {
-      const start = performance.now();
+    try {
+      for (const stmt of statements) {
+        const start = performance.now();
 
-      if (dialect === 'mysql') {
-        const preprocessed = preprocessMySqlQuery(stmt, this.dbName);
-        if (preprocessed.type === 'describe') {
-          const describeResult = this.buildDescribeResult(db, preprocessed.table, start);
-          results.push(describeResult);
-          continue;
+        if (dialect === 'mysql') {
+          const preprocessed = preprocessMySqlQuery(stmt, this.dbName);
+          if (preprocessed.type === 'describe') {
+            results.push(this.buildDescribeResult(db, preprocessed.table, start));
+          } else if (preprocessed.type === 'alter') {
+            alterMySqlTable(db, preprocessed.table, preprocessed.body);
+          } else if (preprocessed.type === 'sql') {
+            this.executeSqlStatement(db, preprocessed.sql, start, results);
+          }
+        } else {
+          this.executeSqlStatement(db, stmt, start, results);
         }
-        this.executeSqlStatement(db, preprocessed.sql, start, results);
-      } else {
-        this.executeSqlStatement(db, stmt, start, results);
       }
+    } finally {
+      if (isDump) db.run('PRAGMA foreign_keys = ON;');
+    }
+
+    if (results.length === 0 && statements.length > 0) {
+      results.push({ columns: [], values: [], rowCount: 0, affectedRows: 0, executionTimeMs: 0 });
     }
 
     return results;
@@ -307,7 +342,7 @@ export class SqlEngine {
       const name = String(col[1] ?? '');
       const type = String(col[2] || 'TEXT');
       const notNull = Number(col[3]) === 1;
-      const dfltValue = col[4] ?? null;
+      const dfltValue = col[4] === 'NULL' ? null : (col[4] ?? null);
       const pk = Number(col[5]) > 0;
 
       const key = pk ? 'PRI' : fkCols.has(name) ? 'MUL' : '';

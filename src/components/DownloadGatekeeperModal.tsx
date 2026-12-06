@@ -12,8 +12,8 @@ interface DownloadGatekeeperModalProps {
 }
 
 const RELEASE_URLS: Record<DownloadPlatform, string> = {
-  macos: 'https://sql.best-tools.app/downloads/SQL-Trainer_1.0.1_aarch64.dmg',
-  windows: 'https://sql.best-tools.app/downloads/SQL-Trainer_1.0.1_x64-setup.exe',
+  macos: 'https://sql.best-tools.app/downloads/SQL-Trainer_1.0.2_aarch64.dmg',
+  windows: 'https://sql.best-tools.app/downloads/SQL-Trainer_1.0.2_x64-setup.exe',
 };
 
 export const DownloadGatekeeperModal: React.FC<DownloadGatekeeperModalProps> = ({

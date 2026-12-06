@@ -9,12 +9,12 @@ export interface DesktopUpdateInfo {
 }
 
 export async function getDesktopAppVersion(): Promise<string> {
-  if (!isTauriEnvironment()) return '1.0.0';
+  if (!isTauriEnvironment()) return '1.0.2';
   try {
     const { getVersion } = await import('@tauri-apps/api/app');
     return await getVersion();
   } catch {
-    return '1.0.0';
+    return '1.0.2';
   }
 }
 

@@ -20,6 +20,7 @@ import {
   getRecentFiles,
   isTauriEnvironment,
   openFile,
+  type OpenedFileResult,
   saveBinaryFile,
   saveSqlFile,
 } from '../utils/fileManager';
@@ -42,10 +43,31 @@ import { Toolbar, WorkspaceMode } from '../components/Toolbar';
 import { SchemaExplorer } from '../components/SchemaExplorer';
 import { SqlEditor, SqlEditorHandle } from '../components/SqlEditor';
 import { ResultTable } from '../components/ResultTable';
+import { QueryTabs } from '../components/QueryTabs';
+import {
+  closeTab,
+  createTab,
+  createWorkspace,
+  isBlankSql,
+  loadScratchWorkspace,
+  nextTabTitle,
+  openInTab,
+  saveScratchWorkspace,
+  type TabWorkspace,
+} from '../utils/queryTabs';
+import { databaseNameFromFile, looksLikeDatabaseScript } from '../utils/databaseImport';
 import { TaskTrainer } from '../components/TaskTrainer';
 import { CheatSheetSidebar } from '../components/CheatSheetSidebar';
 import { ImpressumModal } from '../components/ImpressumModal';
 import { AppHub } from '../components/AppHub';
+import { EditorToolbar } from '../components/EditorToolbar';
+import { StatusBar, statusButton } from '../components/StatusBar';
+import { Toast, type ToastMessage } from '../components/Toast';
+import { CommandPalette, type Command } from '../components/CommandPalette';
+import { ShortcutHelp } from '../components/ShortcutHelp';
+import { ResizeHandle } from '../components/ui/ResizeHandle';
+import { useStoredState } from '../utils/useStoredState';
+import { hasModKey, isTypingTarget } from '../utils/shortcuts';
 import { ErdDesigner } from '../components/ErdDesigner';
 import type { LearningPathId } from '../data/learningPaths';
 import { loadCompletedTaskIds, resetPathProgress } from '../utils/progressStore';
@@ -71,6 +93,28 @@ const DEFAULT_QUERY_BY_DB: Record<string, string> = {
   leer: '-- Eigene Datenbank (Leer)\n-- Erstelle Tabellen mit CREATE TABLE oder nutze links "Beispiel-Tabelle einfügen".\n',
 };
 
+interface TabOutput {
+  results: QueryResult[];
+  error: string | null;
+}
+
+const EMPTY_RESULTS: QueryResult[] = [];
+
+/** Project record with the current query tabs applied. */
+function withTabs(project: SavedDatabaseProject, workspace: TabWorkspace): SavedDatabaseProject {
+  const active = workspace.tabs.find((tab) => tab.id === workspace.activeId);
+  return {
+    ...project,
+    tabs: workspace.tabs,
+    activeTabId: workspace.activeId,
+    lastSql: active?.sql ?? '',
+  };
+}
+
+function projectWorkspace(project: SavedDatabaseProject, title: string): TabWorkspace {
+  return createWorkspace(project.id, project.tabs, project.activeTabId, createTab(title, project.lastSql || ''));
+}
+
 export const TrainerPage: React.FC<TrainerPageProps> = ({
   language,
   onLanguageChange,
@@ -88,29 +132,79 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
   const [activeDatabaseId, setActiveDatabaseId] = useState<string>(DATABASE_PRESETS[0].id);
   const [customFileName, setCustomFileName] = useState<string | null>(null);
   const [customFileContent, setCustomFileContent] = useState<string | Uint8Array | null>(null);
-  const [fileHandle, setFileHandle] = useState<FileSystemFileHandleLike | null>(null);
-  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [fileHandles, setFileHandles] = useState<Record<string, FileSystemFileHandleLike>>({});
 
-  const [dialect, setDialect] = useState<SqlDialect>('mysql');
+  const tabBaseTitle = localizeText(language, 'Abfrage', 'Query');
+  const [workspace, setWorkspace] = useState<TabWorkspace>(() =>
+    loadScratchWorkspace(createTab(`${tabBaseTitle} 1`, DEFAULT_QUERY_BY_DB.schule))
+  );
+  // Updated synchronously so callbacks never act on a stale set of tabs
+  const workspaceRef = useRef(workspace);
+  const updateWorkspace = useCallback((update: (current: TabWorkspace) => TabWorkspace) => {
+    workspaceRef.current = update(workspaceRef.current);
+    setWorkspace(workspaceRef.current);
+  }, []);
+
+  const activeTab =
+    workspace.tabs.find((tab) => tab.id === workspace.activeId) ?? workspace.tabs[0];
+  const sqlCode = activeTab.sql;
+  const hasUnsavedChanges = Boolean(activeTab.dirty);
+  const activeProjectId = workspace.owner;
+  const fileHandle = fileHandles[activeTab.id] ?? null;
+
+  const patchActiveTab = useCallback(
+    (sql: string, dirty: boolean) => {
+      updateWorkspace((current) => ({
+        ...current,
+        tabs: current.tabs.map((tab) =>
+          tab.id === current.activeId ? { ...tab, sql, dirty } : tab
+        ),
+      }));
+    },
+    [updateWorkspace]
+  );
+
+  const dialect: SqlDialect = 'mysql';
   const [mode, setMode] = useState<WorkspaceMode>('hub');
   const [completedIds, setCompletedIds] = useState<string[]>(loadCompletedTaskIds);
   const [taskLaunchTarget, setTaskLaunchTarget] = useState<{
     pathId: LearningPathId | null;
     taskId: string | null;
   }>({ pathId: null, taskId: null });
-  const [sqlCode, setSqlCode] = useState<string>(DEFAULT_QUERY_BY_DB.schule);
   const [schema, setSchema] = useState<TableSchema[]>([]);
-  const [results, setResults] = useState<QueryResult[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [outputs, setOutputs] = useState<Record<string, TabOutput>>({});
+  const results = outputs[activeTab.id]?.results ?? EMPTY_RESULTS;
+  const error = outputs[activeTab.id]?.error ?? null;
+  const showOutput = useCallback((nextResults: QueryResult[], nextError: string | null) => {
+    const id = workspaceRef.current.activeId;
+    setOutputs((prev) => ({ ...prev, [id]: { results: nextResults, error: nextError } }));
+  }, []);
+  const clearOutputs = useCallback(() => setOutputs({}), []);
   const [history, setHistory] = useState<QueryHistoryEntry[]>([]);
   const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>(getRecentFiles);
 
-  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [showPalette, setShowPalette] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const closeToast = useCallback(() => setToast(null), []);
+  const closeShortcuts = useCallback(() => setShowShortcuts(false), []);
+
+  // Layout preferences of the editor workspace
+  const [schemaOpen, setSchemaOpen] = useStoredState('schemaOpen', true);
+  const [schemaWidth, setSchemaWidth] = useStoredState('schemaWidth', 264);
+  const [resultsOpen, setResultsOpen] = useStoredState('resultsOpen', true);
+  const [resultsHeight, setResultsHeight] = useStoredState('resultsHeight', 320);
+  const [helpOpen, setHelpOpen] = useStoredState(
+    'helpOpen',
+    typeof window !== 'undefined' && window.innerWidth >= 1280
+  );
+  const [cursor, setCursor] = useState({ line: 1, column: 1, selected: 0 });
+  const mainRef = useRef<HTMLElement | null>(null);
   const [showImpressum, setShowImpressum] = useState(false);
 
   // Desktop updater state (Tauri only)
   const inTauri = isTauriEnvironment();
-  const [desktopVersion, setDesktopVersion] = useState('1.0.0');
+  const [desktopVersion, setDesktopVersion] = useState('1.0.2');
   const [updateStatus, setUpdateStatus] = useState<
     'idle' | 'checking' | 'available' | 'downloading' | 'up-to-date' | 'error'
   >('idle');
@@ -123,7 +217,6 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
   }, [inTauri]);
 
   const [savedProjects, setSavedProjects] = useState<SavedDatabaseProject[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const savedProjectsRef = useRef<SavedDatabaseProject[]>([]);
   savedProjectsRef.current = savedProjects;
   const activeProject = savedProjects.find((p) => p.id === activeProjectId) ?? null;
@@ -131,11 +224,8 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
   const [savedErdModels, setSavedErdModels] = useState<SavedErdModel[]>([]);
   const [activeErdModel, setActiveErdModel] = useState<SavedErdModel | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setStatusBanner(msg);
-    setTimeout(() => {
-      setStatusBanner((prev) => (prev === msg ? null : prev));
-    }, 3000);
+  const showToast = useCallback((text: string, kind: ToastMessage['kind'] = 'info') => {
+    setToast({ id: Date.now(), text, kind });
   }, []);
 
   const upsertProjectInState = useCallback((saved: SavedDatabaseProject) => {
@@ -182,6 +272,68 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
     []
   );
 
+  const persistWorkspace = useCallback(
+    (current: TabWorkspace) => {
+      if (current.owner === null) {
+        saveScratchWorkspace(current);
+        return;
+      }
+      const project = savedProjectsRef.current.find((p) => p.id === current.owner);
+      if (
+        !project ||
+        (project.activeTabId === current.activeId &&
+          JSON.stringify(project.tabs) === JSON.stringify(current.tabs))
+      ) {
+        return;
+      }
+      const updated = { ...withTabs(project, current), updatedAt: Date.now() };
+      savedProjectsRef.current = savedProjectsRef.current.map((p) =>
+        p.id === updated.id ? updated : p
+      );
+      upsertProjectInState(updated);
+      saveDatabaseProject(updated).catch((err) => console.error('Failed to save queries:', err));
+    },
+    [upsertProjectInState]
+  );
+
+  // Auto-save query tabs
+  useEffect(() => {
+    const timer = window.setTimeout(() => persistWorkspace(workspace), 600);
+    return () => window.clearTimeout(timer);
+  }, [persistWorkspace, workspace]);
+
+  useEffect(() => {
+    const flush = () => persistWorkspace(workspaceRef.current);
+    window.addEventListener('pagehide', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      flush();
+    };
+  }, [persistWorkspace]);
+
+  /** Saves the open tabs and switches to the tabs of a project (or the scratch workspace). */
+  const switchWorkspace = useCallback(
+    (target: SavedDatabaseProject | null) => {
+      const current = workspaceRef.current;
+      if ((target?.id ?? null) === current.owner) return;
+      persistWorkspace(current);
+      updateWorkspace(() =>
+        target
+          ? projectWorkspace(target, `${tabBaseTitle} 1`)
+          : loadScratchWorkspace(createTab(`${tabBaseTitle} 1`))
+      );
+      clearOutputs();
+    },
+    [clearOutputs, persistWorkspace, tabBaseTitle, updateWorkspace]
+  );
+
+  const openScript = useCallback(
+    (title: string, sql: string) => {
+      updateWorkspace((current) => openInTab(current, title, sql));
+    },
+    [updateWorkspace]
+  );
+
   // Load saved database projects and ER models on mount
   useEffect(() => {
     listSavedDatabases()
@@ -197,9 +349,8 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
     engine.loadSql(preset.sql, currentDialect);
     initialSnapshotRef.current = engine.exportBinary();
     setSchema(engine.getSchema());
-    setResults([]);
-    setError(null);
-  }, []);
+    clearOutputs();
+  }, [clearOutputs]);
 
   // Initialize SqlEngine once
   useEffect(() => {
@@ -217,7 +368,7 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
       })
       .catch((err) => {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : String(err));
+        showOutput([], err instanceof Error ? err.message : String(err));
       });
 
     return () => {
@@ -225,42 +376,60 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
       engine.close();
       engineRef.current = null;
     };
-  }, [loadPresetIntoEngine]);
+  }, [loadPresetIntoEngine, showOutput]);
 
   const handleSelectDatabase = useCallback(
     (dbId: string) => {
-      setActiveProjectId(null);
-      if (dbId === 'custom' && customFileContent !== null && engineRef.current) {
+      const engine = engineRef.current;
+      if (!engine) return;
+      if (dbId === 'custom' && customFileContent !== null) {
         try {
           if (customFileContent instanceof Uint8Array) {
-            engineRef.current.loadBinary(customFileContent);
+            engine.loadBinary(customFileContent);
           } else {
-            engineRef.current.loadSql(customFileContent, dialect);
+            engine.loadSql(customFileContent, dialect);
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          setError(msg);
-          showToast(msg);
+          showOutput([], msg);
+          showToast(msg, 'error');
           return;
         }
+        switchWorkspace(null);
         setActiveDatabaseId('custom');
-        initialSnapshotRef.current = engineRef.current.exportBinary();
-        setSchema(engineRef.current.getSchema());
-        setResults([]);
-        setError(null);
+        initialSnapshotRef.current = engine.exportBinary();
+        setSchema(engine.getSchema());
+        clearOutputs();
         return;
       }
 
       const preset = DATABASE_PRESETS.find((p) => p.id === dbId);
       if (!preset) return;
+      switchWorkspace(null);
       setActiveDatabaseId(preset.id);
       loadPresetIntoEngine(preset, dialect);
-      if (DEFAULT_QUERY_BY_DB[preset.id]) {
-        setSqlCode(DEFAULT_QUERY_BY_DB[preset.id]);
-        setHasUnsavedChanges(false);
+      const example = DEFAULT_QUERY_BY_DB[preset.id];
+      const current = workspaceRef.current;
+      const tab = current.tabs.find((item) => item.id === current.activeId);
+      // Only replace the editor content if the user has not written their own query
+      if (
+        example &&
+        tab &&
+        (isBlankSql(tab.sql) || Object.values(DEFAULT_QUERY_BY_DB).includes(tab.sql))
+      ) {
+        patchActiveTab(example, false);
       }
     },
-    [customFileContent, dialect, loadPresetIntoEngine, showToast]
+    [
+      clearOutputs,
+      customFileContent,
+      dialect,
+      loadPresetIntoEngine,
+      patchActiveTab,
+      showOutput,
+      showToast,
+      switchWorkspace,
+    ]
   );
 
   const handleResetDatabase = useCallback(() => {
@@ -273,14 +442,13 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setError(msg);
-        showToast(msg);
+        showOutput([], msg);
+        showToast(msg, 'error');
         return;
       }
       initialSnapshotRef.current = engineRef.current.exportBinary();
       setSchema(engineRef.current.getSchema());
-      setResults([]);
-      setError(null);
+      clearOutputs();
       showToast(t.databases.resetSuccess);
       return;
     }
@@ -288,7 +456,7 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
     const preset = DATABASE_PRESETS.find((p) => p.id === activeDatabaseId) ?? DATABASE_PRESETS[0];
     loadPresetIntoEngine(preset, dialect);
     showToast(t.databases.resetSuccess);
-  }, [activeDatabaseId, customFileContent, dialect, loadPresetIntoEngine, showToast, t.databases.resetSuccess]);
+  }, [activeDatabaseId, clearOutputs, customFileContent, dialect, loadPresetIntoEngine, showOutput, showToast, t.databases.resetSuccess]);
 
   const handleExecute = useCallback(
     (overrideSql?: string) => {
@@ -300,8 +468,8 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
       const start = performance.now();
       try {
         const res = engine.execute(queryToRun, dialect);
-        setResults(res);
-        setError(null);
+        showOutput(res, null);
+        setResultsOpen(true);
         setSchema(engine.getSchema());
 
         const lastRes = res[res.length - 1];
@@ -323,10 +491,9 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
             const binary = engine.exportBinary();
             const stats = computeEngineStats(engine);
             const updated: SavedDatabaseProject = {
-              ...existing,
+              ...withTabs(existing, workspaceRef.current),
               updatedAt: Date.now(),
               binary,
-              lastSql: overrideSql ?? sqlCode,
               ...stats,
             };
             void saveDatabaseProject(updated).then(upsertProjectInState);
@@ -334,8 +501,8 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setError(msg);
-        setResults([]);
+        showOutput([], msg);
+        setResultsOpen(true);
         setSchema(engine.getSchema());
         if (activeProjectId) {
           const existing = savedProjectsRef.current.find((p) => p.id === activeProjectId);
@@ -343,10 +510,9 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
             const binary = engine.exportBinary();
             const stats = computeEngineStats(engine);
             void saveDatabaseProject({
-              ...existing,
+              ...withTabs(existing, workspaceRef.current),
               updatedAt: Date.now(),
               binary,
-              lastSql: overrideSql ?? sqlCode,
               ...stats,
             }).then(upsertProjectInState);
           }
@@ -371,83 +537,162 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
       computeEngineStats,
       dialect,
       isEngineReady,
+      showOutput,
+      setResultsOpen,
       sqlCode,
       upsertProjectInState,
     ]
   );
 
+  /** Runs the selected text, or the whole tab when nothing is selected. */
+  const runFromEditor = () => handleExecute(editorHandleRef.current?.getSelection() || undefined);
+
+  const addTab = useCallback(
+    () =>
+      updateWorkspace((current) => {
+        const tab = createTab(nextTabTitle(current.tabs, tabBaseTitle));
+        return { ...current, tabs: [...current.tabs, tab], activeId: tab.id };
+      }),
+    [tabBaseTitle, updateWorkspace]
+  );
+
   const handlePreviewTable = useCallback(
     (tableName: string) => {
-      const previewQuery = `SELECT * FROM "${tableName.replace(/"/g, '""')}" LIMIT 50;`;
-      setSqlCode(previewQuery);
+      const previewQuery = `SELECT * FROM \`${tableName.replace(/`/g, '``')}\` LIMIT 50;`;
+      // Never overwrite a query the user has written
+      const current = workspaceRef.current;
+      const tab = current.tabs.find((item) => item.id === current.activeId);
+      if (tab && isBlankSql(tab.sql)) patchActiveTab(previewQuery, false);
       handleExecute(previewQuery);
     },
-    [handleExecute]
+    [handleExecute, patchActiveTab]
   );
 
   const handleInsertText = useCallback((text: string) => {
     editorHandleRef.current?.insertText(text);
   }, []);
 
-  const handleSqlChange = useCallback((nextVal: string) => {
-    setSqlCode(nextVal);
-    setHasUnsavedChanges(true);
-  }, []);
+  const handleSqlChange = useCallback(
+    (nextVal: string) => {
+      // The editor also reports programmatic updates; those do not change anything
+      const current = workspaceRef.current;
+      const tab = current.tabs.find((item) => item.id === current.activeId);
+      if (!tab || tab.sql === nextVal) return;
+      patchActiveTab(nextVal, true);
+    },
+    [patchActiveTab]
+  );
 
-  // Debounce-save lastSql when activeProjectId is set
-  useEffect(() => {
-    if (!activeProjectId) return;
-    const timer = window.setTimeout(() => {
-      const existing = savedProjectsRef.current.find((p) => p.id === activeProjectId);
-      if (!existing || existing.lastSql === sqlCode) return;
-      const updated: SavedDatabaseProject = {
-        ...existing,
-        lastSql: sqlCode,
-        updatedAt: Date.now(),
-      };
-      void saveDatabaseProject(updated).then(upsertProjectInState);
-    }, 600);
-    return () => window.clearTimeout(timer);
-  }, [activeProjectId, sqlCode, upsertProjectInState]);
+  /** Creates a saved project from the database currently loaded in the engine and opens it. */
+  const openNewProject = useCallback(
+    async (name: string, source: SavedDatabaseProject['source'], initialSql: string) => {
+      const engine = engineRef.current!;
+      const binary = engine.exportBinary();
+      const stats = computeEngineStats(engine);
+      const tab = createTab(`${tabBaseTitle} 1`, initialSql);
+      const now = Date.now();
+      const saved = await saveDatabaseProject({
+        id: createProjectId(),
+        name,
+        createdAt: now,
+        updatedAt: now,
+        ...stats,
+        source,
+        binary,
+        lastSql: initialSql,
+        tabs: [tab],
+        activeTabId: tab.id,
+      });
+      savedProjectsRef.current = [saved, ...savedProjectsRef.current];
+      upsertProjectInState(saved);
+      switchWorkspace(saved);
+      initialSnapshotRef.current = binary;
+      setCustomFileName(saved.name);
+      setCustomFileContent(binary);
+      setActiveDatabaseId('custom');
+      setSchema(engine.getSchema());
+      clearOutputs();
+      setMode('free');
+      return saved;
+    },
+    [clearOutputs, computeEngineStats, switchWorkspace, tabBaseTitle, upsertProjectInState]
+  );
+
+  /** Imports a `.sql` dump or SQLite file as a new saved database with an empty query. */
+  const importDatabase = useCallback(
+    async (file: OpenedFileResult) => {
+      const engine = engineRef.current;
+      if (!engine || !isEngineReady) return;
+      const name = databaseNameFromFile(file.name);
+      try {
+        const previous = engine.exportBinary();
+        engine.setDatabaseName(name);
+        if (file.content instanceof Uint8Array) {
+          engine.loadBinary(file.content);
+        } else {
+          engine.loadSql(file.content, 'mysql');
+          if (engine.getSchema().length === 0) {
+            engine.loadBinary(previous);
+            throw new Error(
+              localizeText(
+                language,
+                'Die Datei enthält keine Tabellen.',
+                'The file does not contain any tables.'
+              )
+            );
+          }
+        }
+        await openNewProject(name, 'import', '');
+        showToast(
+          localizeText(language, `Datenbank "${name}" geöffnet.`, `Database "${name}" opened.`)
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showOutput([], msg);
+        showToast(
+          localizeText(
+            language,
+            `Datenbank konnte nicht geöffnet werden: ${msg}`,
+            `Could not open database: ${msg}`
+          ),
+          'error'
+        );
+      }
+    },
+    [isEngineReady, language, openNewProject, showOutput, showToast]
+  );
+
+  const handleOpenDatabase = useCallback(async () => {
+    const opened = await openFile('all');
+    if (!opened) return;
+    setRecentFiles(getRecentFiles());
+    await importDatabase(opened);
+  }, [importDatabase]);
 
   const handleOpenFile = useCallback(async () => {
     const opened = await openFile('all');
     if (!opened) return;
-
     setRecentFiles(getRecentFiles());
-    // Only .sql files may be written back via Ctrl/Cmd+S; never overwrite a SQLite database with SQL text.
-    setFileHandle(opened.kind === 'sql' ? (opened.handle ?? null) : null);
 
-    if (opened.kind === 'sqlite' && opened.content instanceof Uint8Array && engineRef.current) {
-      try {
-        engineRef.current.loadBinary(opened.content);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setError(msg);
-        showToast(msg);
-        return;
-      }
-      setActiveProjectId(null);
-      initialSnapshotRef.current = engineRef.current.exportBinary();
-      setCustomFileName(opened.name);
-      setCustomFileContent(opened.content);
-      setActiveDatabaseId('custom');
-      setSchema(engineRef.current.getSchema());
-      setResults([]);
-      setError(null);
-      showToast(`${opened.name} (${t.databases.customLoaded})`);
-      if (mode === 'hub' || mode === 'erd') {
-        setMode('free');
-      }
-    } else if (typeof opened.content === 'string') {
-      setSqlCode(opened.content);
-      setHasUnsavedChanges(false);
-      showToast(opened.name);
-      if (mode === 'hub' || mode === 'erd') {
-        setMode('free');
-      }
+    if (typeof opened.content !== 'string' || looksLikeDatabaseScript(opened.content)) {
+      await importDatabase(opened);
+      return;
     }
-  }, [mode, showToast, t.databases.customLoaded]);
+
+    openScript(opened.name, opened.content);
+    const tabId = workspaceRef.current.activeId;
+    // Only .sql files get a handle, so Ctrl/Cmd+S never overwrites a SQLite database
+    setFileHandles((prev) => {
+      const next = { ...prev };
+      if (opened.handle) next[tabId] = opened.handle;
+      else delete next[tabId];
+      return next;
+    });
+    showToast(opened.name);
+    if (mode === 'hub' || mode === 'erd') {
+      setMode('free');
+    }
+  }, [importDatabase, mode, openScript, showToast]);
 
   const handleCreateEmptyProject = useCallback(
     async (name: string) => {
@@ -457,34 +702,7 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
       try {
         engine.setDatabaseName(cleanName);
         engine.loadSql('', dialect);
-        const binary = engine.exportBinary();
-        const initialSql = DEFAULT_QUERY_BY_DB.leer;
-        const now = Date.now();
-        const project: SavedDatabaseProject = {
-          id: createProjectId(),
-          name: cleanName,
-          createdAt: now,
-          updatedAt: now,
-          tableCount: 0,
-          rowCountTotal: 0,
-          tableNames: [],
-          source: 'empty',
-          binary,
-          lastSql: initialSql,
-        };
-        const saved = await saveDatabaseProject(project);
-        upsertProjectInState(saved);
-        initialSnapshotRef.current = binary;
-        setCustomFileName(saved.name);
-        setCustomFileContent(binary);
-        setActiveDatabaseId('custom');
-        setActiveProjectId(saved.id);
-        setSchema([]);
-        setResults([]);
-        setError(null);
-        setSqlCode(initialSql);
-        setHasUnsavedChanges(false);
-        setMode('free');
+        const saved = await openNewProject(cleanName, 'empty', DEFAULT_QUERY_BY_DB.leer);
         showToast(
           localizeText(
             language,
@@ -494,11 +712,11 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setError(msg);
-        showToast(msg);
+        showOutput([], msg);
+        showToast(msg, 'error');
       }
     },
-    [dialect, isEngineReady, language, showToast, upsertProjectInState]
+    [dialect, isEngineReady, language, openNewProject, showOutput, showToast]
   );
 
   const handleCreateDatabaseFromErd = useCallback(
@@ -509,32 +727,7 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
       try {
         engine.setDatabaseName(cleanName);
         engine.loadSql(sql, dialect);
-        const binary = engine.exportBinary();
-        const stats = computeEngineStats(engine);
-        const now = Date.now();
-        const project: SavedDatabaseProject = {
-          id: createProjectId(),
-          name: cleanName,
-          createdAt: now,
-          updatedAt: now,
-          ...stats,
-          source: 'erd',
-          binary,
-          lastSql: sql,
-        };
-        const saved = await saveDatabaseProject(project);
-        upsertProjectInState(saved);
-        initialSnapshotRef.current = binary;
-        setCustomFileName(saved.name);
-        setCustomFileContent(binary);
-        setActiveDatabaseId('custom');
-        setActiveProjectId(saved.id);
-        setSchema(engine.getSchema());
-        setResults([]);
-        setError(null);
-        setSqlCode(sql);
-        setHasUnsavedChanges(false);
-        setMode('free');
+        await openNewProject(cleanName, 'erd', sql);
         showToast(
           localizeText(
             language,
@@ -544,11 +737,11 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setError(msg);
-        showToast(msg);
+        showOutput([], msg);
+        showToast(msg, 'error');
       }
     },
-    [computeEngineStats, dialect, language, showToast, upsertProjectInState]
+    [dialect, language, openNewProject, showOutput, showToast]
   );
 
   const handleSaveCurrentAsProject = useCallback(
@@ -576,13 +769,14 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
           binary,
           lastSql: sqlCode,
         };
-        const saved = await saveDatabaseProject(project);
+        persistWorkspace(workspaceRef.current);
+        const saved = await saveDatabaseProject(withTabs(project, workspaceRef.current));
+        savedProjectsRef.current = [saved, ...savedProjectsRef.current];
         upsertProjectInState(saved);
+        updateWorkspace((current) => ({ ...current, owner: saved.id }));
         setCustomFileName(saved.name);
         setCustomFileContent(binary);
         setActiveDatabaseId('custom');
-        setActiveProjectId(saved.id);
-        setHasUnsavedChanges(false);
         showToast(
           localizeText(
             language,
@@ -592,7 +786,7 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        showToast(msg);
+        showToast(msg, 'error');
       }
     },
     [
@@ -601,16 +795,20 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
       customFileName,
       isEngineReady,
       language,
+      persistWorkspace,
       showToast,
       sqlCode,
+      updateWorkspace,
       upsertProjectInState,
     ]
   );
 
   const handleOpenSavedProject = useCallback(
-    (project: SavedDatabaseProject) => {
+    (selected: SavedDatabaseProject) => {
       const engine = engineRef.current;
       if (!engine || !isEngineReady) return;
+      persistWorkspace(workspaceRef.current);
+      const project = savedProjectsRef.current.find((p) => p.id === selected.id) ?? selected;
       try {
         engine.setDatabaseName(project.name);
         engine.loadBinary(project.binary);
@@ -618,20 +816,17 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
         setCustomFileName(project.name);
         setCustomFileContent(project.binary);
         setActiveDatabaseId('custom');
-        setActiveProjectId(project.id);
+        switchWorkspace(project);
         setSchema(engine.getSchema());
-        setResults([]);
-        setError(null);
-        setSqlCode(project.lastSql || '');
-        setHasUnsavedChanges(false);
+        clearOutputs();
         setMode('free');
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setError(msg);
-        showToast(msg);
+        showOutput([], msg);
+        showToast(msg, 'error');
       }
     },
-    [isEngineReady, showToast]
+    [clearOutputs, isEngineReady, persistWorkspace, showOutput, showToast, switchWorkspace]
   );
 
   const blogHandoffCheckedRef = useRef(false);
@@ -646,8 +841,7 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
       if (handoff.dbId) {
         handleSelectDatabase(handoff.dbId);
       }
-      setSqlCode(handoff.sql);
-      setHasUnsavedChanges(false);
+      openScript(nextTabTitle(workspaceRef.current.tabs, tabBaseTitle), handoff.sql);
       setMode('free');
     } else if (handoff.type === 'hub-project') {
       listSavedDatabases()
@@ -672,7 +866,7 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
           setMode('hub');
         });
     }
-  }, [handleOpenSavedProject, handleSelectDatabase, isEngineReady, language, showToast]);
+  }, [handleOpenSavedProject, handleSelectDatabase, isEngineReady, language, openScript, showToast, tabBaseTitle]);
 
   const handleRenameProject = useCallback(
     async (id: string, newName: string) => {
@@ -714,14 +908,16 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
     async (id: string) => {
       await deleteSavedDatabase(id);
       setSavedProjects((prev) => prev.filter((p) => p.id !== id));
-      if (activeProjectId === id) {
-        setActiveProjectId(null);
+      savedProjectsRef.current = savedProjectsRef.current.filter((p) => p.id !== id);
+      if (workspaceRef.current.owner === id) {
+        updateWorkspace(() => loadScratchWorkspace(createTab(`${tabBaseTitle} 1`)));
+        clearOutputs();
       }
       showToast(
         localizeText(language, 'Datenbank-Projekt gelöscht.', 'Database project deleted.')
       );
     },
-    [activeProjectId, language, showToast]
+    [clearOutputs, language, showToast, tabBaseTitle, updateWorkspace]
   );
 
   const handleRenameErdModel = useCallback(
@@ -775,16 +971,25 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
   );
 
   const handleSaveFile = useCallback(async () => {
-    const saved = await saveSqlFile(sqlCode, fileHandle?.name || 'query.sql', fileHandle);
-    if (saved) {
-      setFileHandle(saved.handle ?? null);
-      setHasUnsavedChanges(false);
+    const tab = activeTab;
+    const suggested = /\.sql$/i.test(tab.title) ? tab.title : `${tab.title.replace(/[\\/:*?"<>|]+/g, '_')}.sql`;
+    try {
+      const saved = await saveSqlFile(tab.sql, fileHandle?.name || suggested, fileHandle);
+      if (!saved) return;
+      const handle = saved.handle;
+      if (handle) setFileHandles((prev) => ({ ...prev, [tab.id]: handle }));
+      updateWorkspace((current) => ({
+        ...current,
+        tabs: current.tabs.map((item) =>
+          item.id === tab.id ? { ...item, title: saved.name, dirty: item.sql !== tab.sql } : item
+        ),
+      }));
       setRecentFiles(getRecentFiles());
-      showToast(
-        localizeText(language, `Gespeichert: ${saved.name}`, `Saved: ${saved.name}`)
-      );
+      showToast(localizeText(language, `Gespeichert: ${saved.name}`, `Saved: ${saved.name}`));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error');
     }
-  }, [fileHandle, language, showToast, sqlCode]);
+  }, [activeTab, fileHandle, language, showToast, updateWorkspace]);
 
   const handleGradeTask = useCallback(
     async (task: SqlTask): Promise<GradeResult> => {
@@ -846,7 +1051,8 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
           language,
           `Update-Prüfung fehlgeschlagen: ${msg}`,
           `Update check failed: ${msg}`
-        )
+        ),
+        'error'
       );
     }
   }, [desktopVersion, inTauri, language, showToast]);
@@ -867,34 +1073,57 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
           language,
           `Update-Installation fehlgeschlagen: ${msg}`,
           `Update installation failed: ${msg}`
-        )
+        ),
+        'error'
       );
     }
   }, [availableUpdate, language, showToast]);
 
-  // Ctrl/Cmd+S shortcut
+  // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-        if (mode !== 'free' && mode !== 'tasks') return;
-        e.preventDefault();
-        void handleSaveFile();
+      const key = e.key.toLowerCase();
+      const isEditor = mode === 'free' || mode === 'tasks';
+      let action: (() => void) | null = null;
+
+      if (hasModKey(e) && !e.altKey && !e.shiftKey) {
+        if (key === 'k') action = () => setShowPalette((open) => !open);
+        else if (key === 'o') action = () => void handleOpenFile();
+        else if (key === 's' && isEditor) action = () => void handleSaveFile();
+        else if (key === 'b' && isEditor) action = () => setSchemaOpen((open) => !open);
+        else if (key === 'j' && isEditor) action = () => setResultsOpen((open) => !open);
+      } else if (e.altKey && !e.metaKey && !e.ctrlKey && isEditor) {
+        // `code` because Option changes the produced character on macOS
+        const digit = /^Digit([1-9])$/.exec(e.code);
+        if (e.code === 'KeyN') action = addTab;
+        else if (digit) {
+          const tab = workspaceRef.current.tabs[Number(digit[1]) - 1];
+          if (tab) action = () => updateWorkspace((current) => ({ ...current, activeId: tab.id }));
+        }
+      } else if (e.key === '?' && !isTypingTarget(e.target)) {
+        action = () => setShowShortcuts(true);
       }
+
+      if (!action) return;
+      e.preventDefault();
+      e.stopPropagation();
+      action();
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleSaveFile, mode]);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [addTab, handleOpenFile, handleSaveFile, mode, setResultsOpen, setSchemaOpen, updateWorkspace]);
 
   // Warn before leaving with unsaved changes
   useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (!hasUnsavedChanges) return;
+      // Tabs are auto-saved; only changes missing from an opened file can be lost track of
+      if (!workspace.tabs.some((tab) => tab.dirty && fileHandles[tab.id])) return;
       e.preventDefault();
       e.returnValue = '';
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [hasUnsavedChanges]);
+  }, [fileHandles, workspace.tabs]);
 
   // Listen for Tauri native menu events if running inside Tauri
   useEffect(() => {
@@ -951,25 +1180,153 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
     theme,
   ]);
 
+  const isEditorMode = mode === 'free' || mode === 'tasks';
+  const lastResult = results[results.length - 1];
+  const databaseLabel = (() => {
+    if (activeProject) return activeProject.name;
+    const preset = DATABASE_PRESETS.find((p) => p.id === activeDatabaseId);
+    return preset ? localizeText(language, preset.nameDe, preset.nameEn) : customFileName ?? '';
+  })();
+
+  const buildCommands = (): Command[] => {
+    const text = (de: string, en: string) => localizeText(language, de, en);
+    const view = text('Ansicht', 'View');
+    const actions = text('Aktionen', 'Actions');
+    const databases = text('Meine Datenbanken', 'My Databases');
+    const practice = text('Übungsdatenbanken', 'Practice Databases');
+    const editorActions: Command[] = [
+      { id: 'run', group: actions, label: text('SQL ausführen', 'Run SQL'), shortcut: 'mod+enter', run: runFromEditor },
+      { id: 'tab', group: actions, label: text('Neuer Abfrage-Tab', 'New query tab'), shortcut: 'alt+N', run: addTab },
+      { id: 'save', group: actions, label: text('Abfrage als Datei speichern', 'Save query to file'), shortcut: 'mod+S', run: () => void handleSaveFile() },
+      { id: 'reset', group: actions, label: t.controls.resetDb, run: handleResetDatabase },
+      { id: 'schema', group: view, label: text('Schema ein-/ausblenden', 'Toggle schema'), shortcut: 'mod+B', run: () => setSchemaOpen((open) => !open) },
+      { id: 'results', group: view, label: text('Ergebnis ein-/ausblenden', 'Toggle results'), shortcut: 'mod+J', run: () => setResultsOpen((open) => !open) },
+      { id: 'help', group: view, label: text('SQL-Spickzettel ein-/ausblenden', 'Toggle SQL cheat sheet'), run: () => setHelpOpen((open) => !open) },
+    ];
+    return [
+      ...(isEditorMode ? editorActions : []),
+      { id: 'open', group: actions, label: text('Datenbank oder SQL-Datei öffnen', 'Open database or SQL file'), keywords: 'import dump', shortcut: 'mod+O', run: () => void handleOpenFile() },
+      { id: 'new', group: actions, label: text('Neue leere Datenbank', 'New empty database'), keywords: 'create', run: () => void handleCreateEmptyProject('') },
+      { id: 'go-hub', group: view, label: 'Hub', run: () => setMode('hub') },
+      { id: 'go-sql', group: view, label: text('SQL-Editor', 'SQL editor'), run: () => setMode('free') },
+      { id: 'go-tasks', group: view, label: text('Aufgaben-Trainer', 'Task trainer'), run: () => setMode('tasks') },
+      { id: 'go-erd', group: view, label: text('ER-Designer', 'ER designer'), run: () => setMode('erd') },
+      { id: 'theme', group: view, label: theme === 'light' ? t.controls.themeDark : t.controls.themeLight, keywords: 'dark light theme', run: () => onThemeChange(theme === 'light' ? 'dark' : 'light') },
+      { id: 'lang', group: view, label: text('Switch to English', 'Auf Deutsch wechseln'), keywords: 'sprache language', run: () => onLanguageChange(language === 'de' ? 'en' : 'de') },
+      { id: 'keys', group: view, label: text('Tastenkürzel anzeigen', 'Show keyboard shortcuts'), shortcut: '?', run: () => setShowShortcuts(true) },
+      ...savedProjects.map((project) => ({
+        id: `project-${project.id}`,
+        group: databases,
+        label: project.name,
+        keywords: project.tableNames.join(' '),
+        run: () => handleOpenSavedProject(project),
+      })),
+      ...DATABASE_PRESETS.filter((preset) => preset.id !== 'leer').map((preset) => ({
+        id: `preset-${preset.id}`,
+        group: practice,
+        label: localizeText(language, preset.nameDe, preset.nameEn),
+        run: () => {
+          handleSelectDatabase(preset.id);
+          setMode('free');
+        },
+      })),
+    ];
+  };
+
+  const statusLeft = isEditorMode ? (
+    <>
+      <span className="font-semibold text-slate-700 dark:text-slate-300 truncate">{databaseLabel}</span>
+      <span className="hidden sm:inline-flex items-center gap-1">
+        <span className={`w-1.5 h-1.5 rounded-full ${activeProject ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+        {activeProject
+          ? localizeText(language, 'Wird automatisch gespeichert', 'Saved automatically')
+          : localizeText(language, 'Nicht als Projekt gespeichert', 'Not saved as a project')}
+      </span>
+      <span>
+        {schema.length} {localizeText(language, schema.length === 1 ? 'Tabelle' : 'Tabellen', schema.length === 1 ? 'table' : 'tables')}
+      </span>
+    </>
+  ) : (
+    <span>
+      {localizeText(
+        language,
+        'Alle Daten bleiben lokal auf deinem Gerät.',
+        'All data stays locally on your device.'
+      )}
+    </span>
+  );
+
+  const updateText = (() => {
+    switch (updateStatus) {
+      case 'up-to-date':
+        return localizeText(language, 'Aktuell', 'Up to date');
+      case 'checking':
+        return localizeText(language, 'Suche nach Updates…', 'Checking for updates…');
+      case 'available':
+        return localizeText(language, `v${availableUpdate?.version} verfügbar`, `v${availableUpdate?.version} available`);
+      case 'downloading':
+        return localizeText(language, `Lade Update ${updateProgress ?? 0} %`, `Downloading update ${updateProgress ?? 0}%`);
+      case 'error':
+        return localizeText(language, 'Update-Server nicht erreichbar', 'Update server unreachable');
+      default:
+        return null;
+    }
+  })();
+
+  const statusRight = (
+    <>
+      {isEditorMode && (
+        <>
+          {lastResult && !error && (
+            <span className="hidden md:inline font-mono">
+              {lastResult.columns.length > 0
+                ? `${lastResult.rowCount} ${t.results.rowsReturned}`
+                : `${lastResult.affectedRows ?? 0} ${t.results.rowsAffected}`}
+              {' · '}
+              {lastResult.executionTimeMs.toFixed(1)} ms
+            </span>
+          )}
+          {error && <span className="text-rose-600 dark:text-rose-400">{t.results.errorTitle}</span>}
+          <span className="font-mono">
+            {localizeText(language, 'Z', 'Ln')} {cursor.line}, {localizeText(language, 'Sp', 'Col')} {cursor.column}
+            {cursor.selected > 0 && ` (${cursor.selected} ${localizeText(language, 'markiert', 'selected')})`}
+          </span>
+          <span className="font-mono">MySQL</span>
+        </>
+      )}
+      {inTauri && (
+        <>
+          <span className="font-mono">v{desktopVersion}</span>
+          {updateText && <span>{updateText}</span>}
+          {updateStatus === 'available' && availableUpdate?.installAndRestart ? (
+            <button type="button" onClick={() => void handleInstallUpdate()} className={`${statusButton} font-semibold text-blue-600 dark:text-blue-400`}>
+              {localizeText(language, 'Jetzt aktualisieren & neu starten', 'Update now & restart')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={updateStatus === 'checking' || updateStatus === 'downloading'}
+              onClick={() => void handleCheckUpdates()}
+              className={statusButton}
+            >
+              {localizeText(language, 'Nach Updates suchen', 'Check for updates')}
+            </button>
+          )}
+        </>
+      )}
+    </>
+  );
+
   return (
-    <div className="flex flex-col h-screen w-full bg-graph-paper text-slate-900 dark:text-slate-100 overflow-hidden">
+    <div className="flex flex-col h-screen w-full bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 overflow-hidden">
       <Toolbar
         language={language}
         onLanguageChange={onLanguageChange}
         theme={theme}
         onThemeChange={onThemeChange}
-        presets={DATABASE_PRESETS}
-        activeDatabaseId={activeDatabaseId}
-        customFileName={customFileName}
-        hasUnsavedChanges={hasUnsavedChanges}
-        onSelectDatabase={handleSelectDatabase}
-        onResetDatabase={handleResetDatabase}
-        dialect={dialect}
-        onDialectChange={setDialect}
         mode={mode}
         onModeChange={setMode}
-        onOpenHub={() => setMode('hub')}
-        onExecute={() => handleExecute()}
+        hasUnsavedChanges={hasUnsavedChanges}
         onOpenFile={() => void handleOpenFile()}
         onSaveFile={() => void handleSaveFile()}
         recentFiles={recentFiles}
@@ -977,29 +1334,11 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
           clearRecentFiles();
           setRecentFiles([]);
         }}
+        onOpenCommands={() => setShowPalette(true)}
+        onOpenShortcuts={() => setShowShortcuts(true)}
         onOpenImpressum={() => setShowImpressum(true)}
         onCheckUpdates={handleCheckUpdates}
-        onNavigateHome={onNavigate ? () => onNavigate('/') : undefined}
-        activeProjectName={activeProject?.name ?? null}
-        activeProjectId={activeProjectId}
-        savedProjects={savedProjects}
-        onSelectProject={(projectId) => {
-          const proj = savedProjects.find((p) => p.id === projectId);
-          if (proj) handleOpenSavedProject(proj);
-        }}
-        onSaveAsProject={(name) => void handleSaveCurrentAsProject(name)}
-        onRenameActiveProject={
-          activeProjectId
-            ? (newName) => void handleRenameProject(activeProjectId, newName)
-            : undefined
-        }
       />
-
-      {statusBanner && (
-        <div className="px-3 py-1 text-xs font-medium bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-b border-blue-200 dark:border-blue-800 shrink-0">
-          {statusBanner}
-        </div>
-      )}
 
       {mode === 'hub' ? (
         <AppHub
@@ -1025,7 +1364,7 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
             handleSelectDatabase(dbId);
             setMode('free');
           }}
-          onOpenFile={() => void handleOpenFile()}
+          onOpenFile={() => void handleOpenDatabase()}
           onOpenErd={() => {
             setActiveErdModel(null);
             setMode('erd');
@@ -1048,12 +1387,10 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
               )
             );
           }}
-          onNavigate={onNavigate}
         />
       ) : mode === 'erd' ? (
         <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
           <ErdDesigner
-            dialect={dialect}
             language={language}
             onCreateDatabase={handleCreateDatabaseFromErd}
             onBack={() => setMode('hub')}
@@ -1062,155 +1399,168 @@ export const TrainerPage: React.FC<TrainerPageProps> = ({
           />
         </div>
       ) : (
-        /* 3-Column Workspace */
-        <div className="flex flex-1 min-h-0 overflow-hidden">
-          {/* Left: Schema Explorer */}
-          <div className="w-64 lg:w-72 shrink-0 hidden md:block h-full overflow-hidden">
-            <SchemaExplorer
-              schema={schema}
-              language={language}
-              onInsertText={handleInsertText}
-              onPreviewTable={handlePreviewTable}
-            />
-          </div>
+        /* Editor workspace: schema | editor + results | cheat sheet */
+        <div className="flex flex-col flex-1 min-h-0">
+          <EditorToolbar
+            language={language}
+            presets={DATABASE_PRESETS}
+            activeDatabaseId={activeDatabaseId}
+            customFileName={customFileName}
+            activeProjectId={activeProjectId}
+            activeProjectName={activeProject?.name ?? null}
+            savedProjects={savedProjects}
+            hasSelection={cursor.selected > 0}
+            canRun={isEngineReady}
+            schemaOpen={schemaOpen}
+            resultsOpen={resultsOpen}
+            helpOpen={helpOpen}
+            onRun={runFromEditor}
+            onSelectDatabase={handleSelectDatabase}
+            onSelectProject={(projectId) => {
+              const project = savedProjects.find((p) => p.id === projectId);
+              if (project) handleOpenSavedProject(project);
+            }}
+            onResetDatabase={handleResetDatabase}
+            onSaveAsProject={(name) => void handleSaveCurrentAsProject(name)}
+            onRenameProject={(id, name) => void handleRenameProject(id, name)}
+            onToggleSchema={() => setSchemaOpen((open) => !open)}
+            onToggleResults={() => setResultsOpen((open) => !open)}
+            onToggleHelp={() => setHelpOpen((open) => !open)}
+          />
 
-          {/* Center: Optional Task Trainer + SQL Editor + Result Table */}
-          <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-            {mode === 'tasks' && (
-              <div className="shrink-0">
-                <TaskTrainer
-                  databaseId={activeDatabaseId}
-                  language={language}
-                  onGradeTask={handleGradeTask}
-                  onLoadSqlIntoEditor={(sql) => {
-                    setSqlCode(sql);
-                    setHasUnsavedChanges(true);
-                    editorHandleRef.current?.focus();
-                  }}
-                  onSelectDatabase={handleSelectDatabase}
-                  completedIds={completedIds}
-                  onCompletedIdsChange={setCompletedIds}
-                  initialPathId={taskLaunchTarget.pathId}
-                  initialTaskId={taskLaunchTarget.taskId}
+          <div className="flex flex-1 min-h-0 overflow-hidden">
+            {schemaOpen && (
+              <>
+                <div style={{ width: schemaWidth }} className="shrink-0 hidden md:block h-full overflow-hidden">
+                  <SchemaExplorer
+                    schema={schema}
+                    language={language}
+                    onInsertText={handleInsertText}
+                    onPreviewTable={handlePreviewTable}
+                  />
+                </div>
+                <ResizeHandle
+                  orientation="vertical"
+                  label={localizeText(language, 'Schemabreite ändern', 'Resize schema')}
+                  onResize={(delta) => setSchemaWidth((w) => Math.min(480, Math.max(200, w + delta)))}
+                  className="hidden md:block"
                 />
-              </div>
+              </>
             )}
 
-          {/* Editor Pane */}
-          <div className="flex-1 min-h-[160px] flex flex-col overflow-hidden">
-            <div className="flex items-center justify-between px-3 py-1 bg-slate-50/90 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 shrink-0">
-              <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                {t.editor.title}
-              </span>
-              <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500">
-                {t.editor.multiStatementHint}
-              </span>
-            </div>
-            <div className="flex-1 min-h-0">
-              <SqlEditor
-                value={sqlCode}
-                onChange={handleSqlChange}
-                onExecute={() => handleExecute()}
-                schema={schema}
-                dialect={dialect}
-                theme={theme}
+            <main ref={mainRef} className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+              {mode === 'tasks' && (
+                <div className="shrink-0 max-h-[50%] overflow-y-auto">
+                  <TaskTrainer
+                    databaseId={activeDatabaseId}
+                    language={language}
+                    onGradeTask={handleGradeTask}
+                    onLoadSqlIntoEditor={(sql) => {
+                      patchActiveTab(sql, true);
+                      editorHandleRef.current?.focus();
+                    }}
+                    onSelectDatabase={handleSelectDatabase}
+                    completedIds={completedIds}
+                    onCompletedIdsChange={setCompletedIds}
+                    initialPathId={taskLaunchTarget.pathId}
+                    initialTaskId={taskLaunchTarget.taskId}
+                  />
+                </div>
+              )}
+
+              <QueryTabs
                 language={language}
-                editorRef={editorHandleRef}
+                tabs={workspace.tabs}
+                activeId={activeTab.id}
+                onSelect={(id) => updateWorkspace((current) => ({ ...current, activeId: id }))}
+                onAdd={addTab}
+                onClose={(id) =>
+                  updateWorkspace((current) => closeTab(current, id, createTab(`${tabBaseTitle} 1`)))
+                }
+                onRename={(id, title) =>
+                  updateWorkspace((current) => ({
+                    ...current,
+                    tabs: current.tabs.map((tab) => (tab.id === id ? { ...tab, title } : tab)),
+                  }))
+                }
+              />
+
+              <div className="flex-1 min-h-[120px] overflow-hidden">
+                <SqlEditor
+                  key={activeTab.id}
+                  value={sqlCode}
+                  onChange={handleSqlChange}
+                  onExecute={(selection) => handleExecute(selection)}
+                  onCursorChange={setCursor}
+                  schema={schema}
+                  dialect={dialect}
+                  theme={theme}
+                  language={language}
+                  editorRef={editorHandleRef}
+                />
+              </div>
+
+              {resultsOpen && (
+                <>
+                  <ResizeHandle
+                    orientation="horizontal"
+                    label={localizeText(language, 'Ergebnishöhe ändern', 'Resize results')}
+                    onResize={(delta) =>
+                      setResultsHeight((h) => {
+                        const max = (mainRef.current?.clientHeight || 800) - 180;
+                        return Math.max(120, Math.min(max, Math.min(max, h) - delta));
+                      })
+                    }
+                  />
+                  <div style={{ height: resultsHeight }} className="min-h-[120px] max-h-[75%] shrink overflow-hidden">
+                    <ResultTable
+                      results={results}
+                      error={error}
+                      history={history}
+                      language={language}
+                      onSelectHistory={(sql) => {
+                        patchActiveTab(sql, true);
+                        editorHandleRef.current?.focus();
+                      }}
+                      onClearHistory={() => setHistory([])}
+                      onExportCsv={(res) => exportToCsv(res)}
+                      onCapturePng={async (res) => {
+                        const outcome = await captureResultPng(res);
+                        if (outcome === 'download') {
+                          showToast(localizeText(language, 'PNG heruntergeladen.', 'PNG downloaded.'));
+                        }
+                      }}
+                    />
+                  </div>
+                </>
+              )}
+            </main>
+
+            <div className="hidden lg:flex h-full">
+              <CheatSheetSidebar
+                language={language}
+                onInsertText={handleInsertText}
+                collapsed={!helpOpen}
+                onCollapsedChange={(collapsed) => setHelpOpen(!collapsed)}
               />
             </div>
           </div>
-
-          {/* Result Table Pane */}
-          <div className="h-[44%] min-h-[180px] shrink-0 overflow-hidden">
-            <ResultTable
-              results={results}
-              error={error}
-              history={history}
-              language={language}
-              onSelectHistory={(sql) => {
-                setSqlCode(sql);
-                editorHandleRef.current?.focus();
-              }}
-              onClearHistory={() => setHistory([])}
-              onExportCsv={(res) => exportToCsv(res)}
-              onCapturePng={async (res) => {
-                const outcome = await captureResultPng(res);
-                if (outcome === 'download') {
-                  showToast(
-                    localizeText(language, 'PNG heruntergeladen.', 'PNG downloaded.')
-                  );
-                }
-              }}
-            />
-          </div>
-        </main>
-
-        {/* Right: Sticky Cheat Sheet Sidebar */}
-        <div className="hidden lg:flex h-full">
-          <CheatSheetSidebar language={language} onInsertText={handleInsertText} />
         </div>
-      </div>
       )}
 
-      {inTauri && (
-        <footer className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1 bg-slate-100 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
-          <div className="flex items-center gap-2">
-            <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-              SQL-Trainer Desktop v{desktopVersion}
-            </span>
-            {updateStatus === 'up-to-date' && (
-              <span className="text-emerald-600 dark:text-emerald-400">
-                · {localizeText(language, 'Aktuell', 'Up to date')}
-              </span>
-            )}
-            {updateStatus === 'checking' && (
-              <span className="text-blue-600 dark:text-blue-400">
-                · {localizeText(language, 'Suche auf Server nach Updates…', 'Checking server for updates…')}
-              </span>
-            )}
-            {updateStatus === 'available' && availableUpdate?.version && (
-              <span className="text-amber-600 dark:text-amber-400 font-medium">
-                · {localizeText(language, `Version v${availableUpdate.version} verfügbar`, `Version v${availableUpdate.version} available`)}
-              </span>
-            )}
-            {updateStatus === 'downloading' && (
-              <span className="text-blue-600 dark:text-blue-400 font-medium">
-                · {localizeText(
-                  language,
-                  `Lade Update${updateProgress !== null ? ` (${updateProgress}%)` : ''} & überschreibe…`,
-                  `Downloading update${updateProgress !== null ? ` (${updateProgress}%)` : ''} & installing…`
-                )}
-              </span>
-            )}
-            {updateStatus === 'error' && (
-              <span className="text-rose-600 dark:text-rose-400">
-                · {localizeText(language, 'Update-Server nicht erreichbar', 'Update server unreachable')}
-              </span>
-            )}
-          </div>
+      <StatusBar
+        language={language}
+        left={statusLeft}
+        right={statusRight}
+        onOpenShortcuts={() => setShowShortcuts(true)}
+        onOpenWebsite={!inTauri && onNavigate ? () => onNavigate('/') : undefined}
+      />
 
-          <div className="flex items-center gap-2">
-            {updateStatus === 'available' && availableUpdate?.installAndRestart ? (
-              <button
-                type="button"
-                onClick={() => void handleInstallUpdate()}
-                className="px-2.5 py-0.5 rounded bg-blue-600 hover:bg-blue-500 text-white font-medium transition-colors cursor-pointer"
-              >
-                {localizeText(language, 'Jetzt aktualisieren & neu starten', 'Update now & restart')}
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={updateStatus === 'checking' || updateStatus === 'downloading'}
-                onClick={() => void handleCheckUpdates()}
-                className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-medium transition-colors disabled:opacity-50 cursor-pointer"
-              >
-                {localizeText(language, 'Nach Updates suchen', 'Check for updates')}
-              </button>
-            )}
-          </div>
-        </footer>
+      {toast && <Toast language={language} toast={toast} onClose={closeToast} />}
+      {showPalette && (
+        <CommandPalette language={language} commands={buildCommands()} onClose={() => setShowPalette(false)} />
       )}
+      {showShortcuts && <ShortcutHelp language={language} onClose={closeShortcuts} />}
 
       <ImpressumModal
         isOpen={showImpressum}
