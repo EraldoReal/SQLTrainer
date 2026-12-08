@@ -77,3 +77,12 @@ describe('MySQL dump import', () => {
     expect(e.execute('SELECT id FROM a ORDER BY id', 'mysql')[0].values).toEqual([[1], [2]]);
   });
 });
+
+describe('schema-qualified scripts without CREATE SCHEMA', () => {
+  it('runs a separate INSERT file that names the schema', async () => {
+    const e = await engine();
+    e.loadSql('CREATE SCHEMA IF NOT EXISTS `yoga`;\nUSE `yoga`;\nCREATE TABLE IF NOT EXISTS `yoga`.`ort` (`ortnr` INT NOT NULL, `Ort` VARCHAR(30), PRIMARY KEY (`ortnr`));', 'mysql');
+    e.execute("INSERT INTO `yoga`.`ort` (`ortnr`, `Ort`) VALUES ('1', 'Wangen');\nINSERT INTO `yoga`.`ort` (`ortnr`, `Ort`) VALUES ('2', 'Kißlegg');", 'mysql');
+    expect(e.execute('SELECT count(*) FROM ort', 'mysql')[0].values).toEqual([[2]]);
+  });
+});

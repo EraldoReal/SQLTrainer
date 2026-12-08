@@ -1,6 +1,6 @@
 [package]
 name = "sql-trainer"
-version = "1.0.2"
+version = "1.0.3"
 description = "Interaktiver SQL-Trainer (MySQL & SQLite) für Schule, Abitur und Studium"
 authors = ["Eren Kazokoglu <info@best-tools.app>"]
 edition = "2021"

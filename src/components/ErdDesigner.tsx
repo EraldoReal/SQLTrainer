@@ -160,6 +160,9 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
   const [selectedRelationId, setSelectedRelationId] = useState<string | null>(null);
   const linkDragRef = useRef<string | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const panRef = useRef<{ x: number; y: number; left: number; top: number; moved: boolean } | null>(null);
+  const [isPanning, setIsPanning] = useState(false);
 
   // Dragging state
   const dragRef = useRef<{
@@ -168,6 +171,9 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
     startY: number;
     origX: number;
     origY: number;
+    lastX: number;
+    lastY: number;
+    frame: number;
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -226,6 +232,10 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
   const toolRef = useRef(tool);
   toolRef.current = tool;
 
+  /** Empty canvas or the line layer, but not an icon inside a table card. */
+  const isCanvasBackground = (e: React.SyntheticEvent) =>
+    e.target === e.currentTarget || (e.target as Element).hasAttribute('data-erd-lines');
+
   const canvasPoint = (clientX: number, clientY: number) => {
     const rect = canvasRef.current?.getBoundingClientRect();
     return { x: clientX - (rect?.left ?? 0), y: clientY - (rect?.top ?? 0) };
@@ -282,20 +292,48 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
       }
       const drag = dragRef.current;
       if (!drag) return;
-      const dx = e.clientX - drag.startX;
-      const dy = e.clientY - drag.startY;
-      const nextX = Math.max(16, Math.round(drag.origX + dx));
-      const nextY = Math.max(16, Math.round(drag.origY + dy));
-
-      setModel((prev) => ({
-        ...prev,
-        entities: prev.entities.map((ent) =>
-          ent.id === drag.entityId ? { ...ent, x: nextX, y: nextY } : ent
-        ),
-      }));
+      // A release outside the window never reaches us: stop dragging once no button is held
+      if (e.buttons === 0) {
+        dragRef.current = null;
+        return;
+      }
+      drag.lastX = e.clientX;
+      drag.lastY = e.clientY;
+      // Coalesce moves: the line routing is recomputed for every model change
+      if (drag.frame) return;
+      drag.frame = window.requestAnimationFrame(() => {
+        const current = dragRef.current;
+        if (!current) return;
+        current.frame = 0;
+        const nextX = Math.max(16, Math.round(current.origX + current.lastX - current.startX));
+        const nextY = Math.max(16, Math.round(current.origY + current.lastY - current.startY));
+        setModel((prev) => ({
+          ...prev,
+          entities: prev.entities.map((ent) =>
+            ent.id === current.entityId && (ent.x !== nextX || ent.y !== nextY)
+              ? { ...ent, x: nextX, y: nextY }
+              : ent
+          ),
+        }));
+      });
     };
 
     const handlePointerUp = (e: PointerEvent) => {
+      const finished = dragRef.current;
+      if (finished) {
+        if (finished.frame) window.cancelAnimationFrame(finished.frame);
+        // Apply the last pointer position that the pending frame would have used
+        const finalX = Math.max(16, Math.round(finished.origX + finished.lastX - finished.startX));
+        const finalY = Math.max(16, Math.round(finished.origY + finished.lastY - finished.startY));
+        setModel((prev) => ({
+          ...prev,
+          entities: prev.entities.map((ent) =>
+            ent.id === finished.entityId && (ent.x !== finalX || ent.y !== finalY)
+              ? { ...ent, x: finalX, y: finalY }
+              : ent
+          ),
+        }));
+      }
       dragRef.current = null;
       const sourceId = linkDragRef.current;
       if (!sourceId) return;
@@ -340,6 +378,9 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
       startY: e.clientY,
       origX: entity.x,
       origY: entity.y,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      frame: 0,
     };
   };
 
@@ -640,26 +681,26 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
 
   const canvasWidth = useMemo(() => {
     const maxEntityX = model.entities.reduce(
-      (acc, e) => Math.max(acc, e.x + CARD_WIDTH + 120),
-      960
+      (acc, e) => Math.max(acc, e.x + CARD_WIDTH + 1600),
+      4000
     );
     const maxJunctionX = junctionCards.reduce(
-      (acc, j) => Math.max(acc, j.x + JUNCTION_CARD_WIDTH + 120),
-      960
+      (acc, j) => Math.max(acc, j.x + JUNCTION_CARD_WIDTH + 1600),
+      4000
     );
-    return Math.max(960, maxEntityX, maxJunctionX);
+    return Math.max(4000, maxEntityX, maxJunctionX);
   }, [model.entities, junctionCards]);
 
   const canvasHeight = useMemo(() => {
     const maxEntityY = model.entities.reduce(
-      (acc, e) => Math.max(acc, e.y + heightOf(e) + 120),
-      620
+      (acc, e) => Math.max(acc, e.y + heightOf(e) + 1200),
+      3000
     );
     const maxJunctionY = junctionCards.reduce(
-      (acc, j) => Math.max(acc, j.y + JUNCTION_CARD_HEIGHT + 120),
-      620
+      (acc, j) => Math.max(acc, j.y + JUNCTION_CARD_HEIGHT + 1200),
+      3000
     );
-    return Math.max(620, maxEntityY, maxJunctionY);
+    return Math.max(3000, maxEntityY, maxJunctionY);
   }, [model.entities, junctionCards, foreignKeyRows]);
 
   /** Lines between the tables, attached to the key rows they connect. */
@@ -959,14 +1000,44 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
             </div>
           )}
 
-          <div className="flex-1 overflow-auto bg-graph-paper">
+          <div ref={scrollerRef} className="flex-1 overflow-auto bg-graph-paper">
           <div
             ref={canvasRef}
             data-testid="erd-canvas"
-            className={`relative ${tool === 'table' ? 'cursor-crosshair' : ''}`}
+            className={`relative ${tool === 'table' ? 'cursor-crosshair' : isPanning ? 'cursor-grabbing' : 'cursor-grab'}`}
             style={{ width: `${canvasWidth}px`, height: `${canvasHeight}px` }}
+            onPointerDown={(e) => {
+              const onBackground = isCanvasBackground(e);
+              const scroller = scrollerRef.current;
+              if (!onBackground || tool === 'table' || e.button !== 0 || !scroller) return;
+              panRef.current = { x: e.clientX, y: e.clientY, left: scroller.scrollLeft, top: scroller.scrollTop, moved: false };
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setIsPanning(true);
+            }}
+            onPointerMove={(e) => {
+              const pan = panRef.current;
+              const scroller = scrollerRef.current;
+              if (!pan || !scroller) return;
+              const dx = e.clientX - pan.x;
+              const dy = e.clientY - pan.y;
+              if (Math.abs(dx) + Math.abs(dy) > 3) pan.moved = true;
+              scroller.scrollLeft = pan.left - dx;
+              scroller.scrollTop = pan.top - dy;
+            }}
+            onPointerUp={(e) => {
+              if (!panRef.current) return;
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+              setIsPanning(false);
+              // keep `moved` until the click that follows the release has been ignored
+              window.setTimeout(() => { panRef.current = null; }, 0);
+            }}
+            onPointerCancel={() => {
+              panRef.current = null;
+              setIsPanning(false);
+            }}
             onClick={(e) => {
-              const onBackground = e.target === e.currentTarget || (e.target as Element).tagName === 'svg';
+              if (panRef.current?.moved) return;
+              const onBackground = isCanvasBackground(e);
               if (!onBackground) return;
               if (tool === 'table') {
                 handleAddEntity(canvasPoint(e.clientX, e.clientY));
@@ -977,6 +1048,7 @@ export const ErdDesigner: React.FC<ErdDesignerProps> = ({
           >
             {/* SVG Relationship Lines */}
             <svg
+              data-erd-lines
               className="absolute inset-0"
               width={canvasWidth}
               height={canvasHeight}

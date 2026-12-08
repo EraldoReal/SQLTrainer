@@ -465,6 +465,11 @@ function stripSchemaQualifiers(statements: string[]): string[] {
       /^(?:CREATE\s+(?:DATABASE|SCHEMA)\s+(?:IF\s+NOT\s+EXISTS\s+)?|USE\s+)[`"]?(\w+)/i
     );
     if (match) schemas.add(match[1]);
+    // Scripts without CREATE SCHEMA (e.g. a separate INSERT file) still name the schema
+    const qualified = stripLeadingComments(stmt).match(
+      /^(?:(?:INSERT|REPLACE)\s+(?:IGNORE\s+)?INTO|UPDATE|DELETE\s+FROM|(?:CREATE|DROP|ALTER)\s+TABLE(?:\s+IF\s+(?:NOT\s+)?EXISTS)?|TRUNCATE(?:\s+TABLE)?)\s+[`"]?(\w+)[`"]?\s*\.\s*[`"A-Za-z_]/i
+    );
+    if (qualified) schemas.add(qualified[1]);
   }
   if (schemas.size === 0) return statements;
   const names = Array.from(schemas).join('|');
